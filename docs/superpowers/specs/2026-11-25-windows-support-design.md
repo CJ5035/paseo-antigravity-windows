@@ -80,8 +80,12 @@ provider.ts / usage.ts / cli-version.ts / transport.ts
        - Return `{ command, args, spawnOptions: { shell: false, detached: false, windowsHide: true } }`.
        - Zero `cmd.exe` overhead, zero console window flash, no shell interpolation.
     3. **Batch wrapper (`.cmd`/`.bat`)**:
-       - Reject any character in `[\r\n\0]` in `command` or `args` with a safe error (`"启动参数包含不受支持的控制字符。"`).
-       - Build a strictly escaped command line (`quoteCmdCommand` / `quoteCmdArg` escaping `"`, `%`, `!`, `^`, `&`, `|`, `<`, `>`, `(`, `)` as needed for `cmd.exe /d /s /c`).
+       - Reject any character in `[\r\n\0]` in `command` or `args`, and reject `"` in `command` (illegal in Windows file paths) with a safe error (`"启动参数包含不受支持的控制字符。"`).
+       - Format the command line using the empirically verified `cross-spawn` double-escape algorithm for `cmd.exe /d /s /c`:
+         - Command path: wrap in `"..."` (if the path contains `%`, neutralize `%` outside quotes via `cmd.replace(/%/g, '"^%"')` so `cmd.exe` does not expand environment variables in the executable path).
+         - Each argument (`escapeCmdArg`):
+           1. Escape backslashes preceding quotes (`(\\*)"` → `$1$1\"`) and trailing backslashes (`(\\*)$` → `$1$1`), then wrap in `"..."` (standard Win32 `CommandLineToArgvW` quoting).
+           2. Apply `s.replace(/([()%!^"<>&|])/g, "^$1")` **twice** (first pass survives `cmd.exe /c`, second pass survives batch `%*` re-parsing; note `^` escapes `"` too so `cmd.exe` treats metacharacters as unquoted and strips every `^` before handing the exact original string to the wrapped executable).
        - Resolve `comSpec = getEnv(env, "ComSpec") || "cmd.exe"`.
        - Return `{ command: comSpec, args: ["/d", "/s", "/c", `"${commandLine}"`], spawnOptions: { shell: false, detached: false, windowsHide: true, windowsVerbatimArguments: true } }`.
 
@@ -173,7 +177,7 @@ close() -> rejectPendingWrite() -> child.stdin.destroy() -> stopProcessGroup(pid
                                                                                ▼          ▼
                                                      [Phase 3] Need orphan sweep? (hasOpenPipes() || exit race)
                                                         ├─ No  ──► return undefined
-                                                        └─ Yes ──► PowerShell read-only Get-CimInstance Win32_Process (3s timeout)
+                                                        └─ Yes ──► PowerShell read-only Get-CimInstance Win32_Process (5s timeout, 4MB maxBuffer)
                                                                      ├─ Success -> BFS with createdAtMs >= spawnedAt - 2000
                                                                      │    ├─ Descendants found -> taskkill /T /F /PID ... (fallback forceKillPid)
                                                                      │    └─ No descendants -> return undefined
@@ -183,11 +187,11 @@ close() -> rejectPendingWrite() -> child.stdin.destroy() -> stopProcessGroup(pid
 #### Critical Invariants
 1. **Locale-independent `taskkill` handling**: Never parse localized stderr strings. Only inspect exit code (`0` = ok, `128` = not found) combined with `isAlive(pid)` (`process.kill(pid, 0)` throwing `ESRCH`).
 2. **PID-reuse safety**: `transport.ts` captures `const spawnedAt = Date.now()` immediately before `spawn(...)`. `findWindowsDescendants` only follows edges where `child.createdAtMs >= spawnedAt - 2000`, skips `selfPid` (the Paseo daemon), and tracks `visited` to prevent cycles.
-3. **Constrained Language Mode safety**: The Phase 3 CIM query uses only built-in read-only PowerShell cmdlets and property projection — zero `.NET` type casts, zero method invocations, zero `Add-Type`, zero disk writes:
-   `@(Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CreationDate) | ConvertTo-Json -Compress`
+3. **Constrained Language Mode safety**: The Phase 3 CIM query uses only built-in read-only PowerShell cmdlets and minimal property projection (`-Property` avoids fetching 40+ unused WMI fields) — zero `.NET` type casts, zero method invocations, zero `Add-Type`, zero disk writes:
+   `@(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Select-Object ProcessId,ParentProcessId,CreationDate) | ConvertTo-Json -Compress`
    Timestamp parsing happens in TypeScript (`parseWindowsCreationDate`), supporting both Windows PowerShell 5.1 `"/Date(<ms>)/"` strings and PowerShell 7+ ISO-8601 strings.
-4. **Bounded timeouts everywhere**: Every `taskkill` and `powershell` invocation uses `windowsHide: true`, an explicit 3000ms timeout (with `.unref()`), and hard kill on timeout so `close()` always settles.
-5. **Fast path optimization**: Clean exits where the root process terminates on stdin EOF and stdout/stderr close incur **zero** `taskkill` and **zero** PowerShell process spawns.
+4. **Bounded timeouts & buffer limits everywhere**: Every `taskkill` uses `windowsHide: true` with a 3000ms timeout (`.unref()`). The Phase 3 PowerShell CIM query uses `windowsHide: true`, a **5000ms** timeout (empirical cold-start is ~1.6s on idle Windows; 5s avoids false timeouts under load/AV), and a **4 MB** stdout `maxBuffer` (typical process tables are 55–200 KB). Helper processes are hard-killed on timeout so `close()` always settles.
+5. **Fast path optimization**: Clean exits where the root process terminates on stdin EOF and stdout closes incur **zero** `taskkill` and **zero** PowerShell process spawns.
 
 ---
 
@@ -196,7 +200,7 @@ close() -> rejectPendingWrite() -> child.stdin.destroy() -> stopProcessGroup(pid
 1. Remove lines 61–62 (`if (process.platform === "win32") throw ...`).
 2. Capture `const spawnedAt = Date.now()` before `spawn`.
 3. Resolve command/args via `prepareLaunch(launch.command, launch.args, mergedEnv)` where `mergedEnv = mergeEnv(launch.env, context.env)`.
-4. Pass `{ spawnedAt, hasOpenPipes: () => !child.stdout.readableEnded || !child.stderr.readableEnded }` to `stopProcessGroup(child.pid, 1000, ...)`.
+4. Pass `{ spawnedAt, hasOpenPipes: () => !child.stdout.readableEnded }` to `stopProcessGroup(child.pid, 1000, ...)` — matching `transport.ts:352` (`if (child.stdout.readableEnded) void endOutput(); else drainThenClose();`) so normal `endOutput()` closes never spuriously trigger Phase 3 CIM due to async `stderr` pipe end lag.
 5. Keep `close()` order intact: `rejectPendingWrite?.()` → `child.stdin.destroy()` → `await stopOwned()` → destroy all stdio streams. This guarantees blocked stdin writes release immediately before the Windows grace period, identical to POSIX.
 6. Keep `drainThenClose()` intact: when `child` exits while `!child.stdout.readableEnded`, the 1000ms timer invokes `stopOwned()`, which triggers Phase 3 orphan sweep on Windows to reap pipe-holding descendants and allow real stdout `end` to flush `StringDecoder`.
 7. **Exit metadata**: No breaking changes needed — Windows exits emit `{ code, signal: null }` (or `signal` when killed via Node), formatted as `（退出码 ${exitInfo.code}）`.
@@ -258,6 +262,7 @@ Add an optional `platform: NodeJS.Platform = process.platform` parameter to `nor
    - For `"signal-term"` (`process.kill(process.pid, "SIGTERM")` inside `fixture.mjs`), expect `"SIGTERM"` on POSIX and `"退出码 1"` on `win32` (Windows `TerminateProcess` exit semantics).
 4. **`tests/session-cwd.test.ts`**:
    - Use `"junction"` type for `symlinkSync` on `win32` (works without Admin or Developer Mode), with a graceful `EPERM` guard if a locked-down environment still forbids junctions.
+   - Replace NTFS-illegal `?` in real-directory fixtures on `win32` (`"a+b #%&"` on `win32`, keeping `"a+b #?%&"` on POSIX); `?` rejection in `file:` URLs remains tested cross-platform via `unchangedWithoutStat`.
    - Partition platform-specific `file:///` and `"C:\\a%20b"` assertions using the injectable `platform` parameter so **both** POSIX and Windows rules are verified on every OS.
 5. **`package.json`**:
    - Verify `pnpm test` (`node --import tsx --test tests/*.test.ts`) executes the full suite on Windows PowerShell and cmd.exe (adjusting glob quoting only if required by Node/shell on Windows).
