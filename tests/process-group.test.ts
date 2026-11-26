@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import {
   stopGroup,
+  stopProcessGroup,
   stopWindowsTree,
   findWindowsDescendants,
   parseWindowsCreationDate,
@@ -465,3 +467,169 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
   assert.ok(await stopWindowsTree(budgetCap.ops, 40, 200));
   assert.deepEqual(budgetCap.calls, []);
 });
+
+test("stopProcessGroup(undefined) resolves immediately with undefined", async () => {
+  assert.equal(await stopProcessGroup(undefined), undefined);
+});
+
+function isLivePid(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function readFirstLine(stream: NodeJS.ReadableStream): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let buf = "";
+    const onData = (chunk: Buffer | string) => {
+      buf += chunk.toString();
+      const idx = buf.indexOf("\n");
+      if (idx !== -1) {
+        cleanup();
+        resolve(buf.slice(0, idx).trim());
+      }
+    };
+    const onEnd = () => {
+      cleanup();
+      reject(new Error(`Stream ended before newline (got: ${JSON.stringify(buf)})`));
+    };
+    const onError = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+    };
+    stream.on("data", onData);
+    stream.once("end", onEnd);
+    stream.once("error", onError);
+  });
+}
+
+test(
+  "stopProcessGroup on win32 kills live child+grandchild tree via Phase 2 taskkill",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const spawnedAt = Date.now();
+    const childScript = [
+      'const { spawn } = require("node:child_process");',
+      'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: ["ignore", "inherit", "inherit"], windowsHide: true });',
+      'process.stdout.write(String(gc.pid) + "\\n");',
+      'setInterval(() => {}, 1000);',
+    ].join(" ");
+    const child = spawn(process.execPath, ["-e", childScript], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    let grandchildPid: number | undefined;
+    try {
+      assert.ok(child.pid, "child process should have a PID");
+      let exited = false;
+      let exitedAt: number | undefined;
+      let pipeOpen = true;
+      child.once("exit", () => {
+        exited = true;
+        exitedAt = Date.now();
+      });
+      child.stdout.once("close", () => {
+        pipeOpen = false;
+      });
+      grandchildPid = Number(await readFirstLine(child.stdout));
+      child.stdout.resume();
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      assert.ok(isLivePid(child.pid));
+      assert.ok(isLivePid(grandchildPid));
+
+      const result = await stopProcessGroup(child.pid, 50, {
+        spawnedAt,
+        rootExited: () => exited,
+        rootExitedAt: () => exitedAt,
+        hasOpenPipes: () => pipeOpen,
+      });
+      assert.equal(result, undefined);
+      assert.equal(isLivePid(child.pid), false);
+      assert.equal(isLivePid(grandchildPid), false);
+      assert.equal(pipeOpen, false);
+    } finally {
+      child.stdout?.destroy();
+      for (const pid of [child.pid, grandchildPid]) {
+        if (pid !== undefined) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  },
+);
+
+test(
+  "stopProcessGroup on win32 sweeps detached orphan grandchild via Phase 3 PowerShell CIM + taskkill",
+  { skip: process.platform !== "win32" },
+  async () => {
+    const spawnedAt = Date.now();
+    const childScript = [
+      'const { spawn } = require("node:child_process");',
+      'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"], windowsHide: true });',
+      'gc.unref();',
+      'process.stdout.write(String(gc.pid) + "\\n", () => process.exit(0));',
+    ].join(" ");
+    const child = spawn(process.execPath, ["-e", childScript], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    let grandchildPid: number | undefined;
+    try {
+      assert.ok(child.pid, "child process should have a PID");
+      let exited = false;
+      let exitedAt: number | undefined;
+      let pipeOpen = true;
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once("exit", () => {
+          exited = true;
+          exitedAt = Date.now();
+          resolve();
+        });
+      });
+      child.stdout.once("close", () => {
+        pipeOpen = false;
+      });
+      grandchildPid = Number(await readFirstLine(child.stdout));
+      child.stdout.resume();
+      await exitPromise;
+
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      assert.ok(isLivePid(grandchildPid), "detached grandchild should still be alive after root exit");
+      assert.equal(pipeOpen, true, "inherited pipe should remain open while grandchild lives");
+
+      const result = await stopProcessGroup(child.pid, 0, {
+        spawnedAt,
+        rootExited: () => exited,
+        rootExitedAt: () => exitedAt,
+        hasOpenPipes: () => pipeOpen,
+        budgetMs: 10_000,
+      });
+      assert.equal(result, undefined);
+      assert.equal(isLivePid(grandchildPid), false);
+      assert.equal(pipeOpen, false);
+    } finally {
+      child.stdout?.destroy();
+      for (const pid of [child.pid, grandchildPid]) {
+        if (pid !== undefined) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  },
+);
