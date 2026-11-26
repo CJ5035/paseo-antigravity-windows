@@ -480,12 +480,21 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
   });
   assert.ok(await stopWindowsTree(cimFailOpen.ops, 0));
 
+  let cimClosedAlive = true;
   const cimFailClosed = makeWinOps({
-    isAlive: () => false,
+    isAlive: () => cimClosedAlive,
     hasOpenPipes: () => false,
-    listProcesses: async () => undefined,
+    taskkillTree: async () => {
+      cimClosedAlive = false;
+      return "not_found";
+    },
+    listProcesses: async () => {
+      cimFailClosed.calls.push("listProcesses");
+      return undefined;
+    },
   });
-  assert.equal(await stopWindowsTree(cimFailClosed.ops, 0), undefined);
+  assert.equal(await stopWindowsTree(cimFailClosed.ops, 40), undefined);
+  assert.deepEqual(cimFailClosed.calls, ["listProcesses"]);
 
   // Overall budgetMs enforcement across phases: Phase 2 consumes entire budget -> skips listProcesses
   let phase2Alive = true;
@@ -2110,6 +2119,19 @@ Apply these exact edits to `tests/session-cwd.test.ts`:
      unchangedWithoutStat("C:\\a%20b", "linux");
      for (const p of ["C:a%20b", "/a%20b", "\\a%20b", "\\\\.\\pipe\\a%20b", "\\\\?\\C:\\a%20b", "\\\\??\\C:\\a%20b", "\\\\host%20a\\share\\b"]) {
        unchangedWithoutStat(p, "win32");
+     }
+   });
+
+   test("leaves malformed encoding and ambiguous file URLs untouched", () => {
+     for (const p of ["/tmp/%", "/tmp/%ZZ", "/tmp/%E4%B8", "/tmp/%FF"]) {
+       unchangedWithoutStat(p, "linux");
+     }
+     for (const p of ["C:\\tmp\\%", "C:\\tmp\\%ZZ", "C:\\tmp\\%E4%B8", "C:\\tmp\\%FF"]) {
+       unchangedWithoutStat(p, "win32");
+     }
+     for (const url of ["file:relative", "file:///tmp/%ZZ", "file:///C:/tmp/%ZZ", "file://remote.test/tmp/name", "file:///tmp/a?query", "file:///tmp/a#fragment", "file:///tmp/a\\b", "file:///tmp/a\nb", "file:///tmp/space name"]) {
+       unchangedWithoutStat(url, "linux");
+       unchangedWithoutStat(url, "win32");
      }
    });
 
