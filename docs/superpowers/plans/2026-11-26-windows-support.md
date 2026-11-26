@@ -655,7 +655,7 @@ export function findWindowsDescendants(
     const current = queue[i]!;
     const minCreated = Math.max(spawnedAt, current.createdAtMs) - skewMs;
     for (const child of byParent.get(current.pid) ?? []) {
-      if (visited.has(child.pid)) continue;
+      if (child.pid <= 0 || visited.has(child.pid)) continue;
       if (child.createdAtMs < minCreated) continue;
       if (current.isRoot) {
         if (reusedAt !== undefined && child.createdAtMs >= reusedAt) continue;
@@ -917,12 +917,13 @@ function listWindowsProcesses(
         for (const item of list) {
           if (!item || typeof item !== "object") continue;
           const rec = item as Record<string, unknown>;
-          const pid = Number(rec.ProcessId);
-          const parentPid = Number(rec.ParentProcessId);
+          const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : NaN;
+          const parentPid =
+            typeof rec.ParentProcessId === "number" ? rec.ParentProcessId : NaN;
           const createdAtMs = parseWindowsCreationDate(rec.CreationDate);
           if (
             Number.isInteger(pid) &&
-            pid >= 0 &&
+            pid > 0 &&
             Number.isInteger(parentPid) &&
             parentPid >= 0 &&
             createdAtMs !== undefined
@@ -1304,6 +1305,7 @@ test("win32 execLaunch redacts secrets, enforces stderr maxBuffer, and reaps std
   // Timeout with detached stderr-only orphan child must reject cleanly and reap the orphan
   const dir = mkdtempSync(join(tmpdir(), "agy-stderr-"));
   const pidFile = join(dir, "pid");
+  let orphanPid: number | undefined;
   try {
     await assert.rejects(
       execLaunch(
@@ -1312,15 +1314,19 @@ test("win32 execLaunch redacts secrets, enforces stderr maxBuffer, and reaps std
           "-e",
           `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','ignore','inherit'],detached:true,windowsHide:true});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0);`,
         ],
-        { env: {}, timeout: 400, maxBuffer: 8192 },
+        { env: {}, timeout: 1200, maxBuffer: 8192 },
       ),
     );
-    const { readFileSync } = await import("node:fs");
-    const orphanPid = Number(readFileSync(pidFile, "utf8").trim());
+    const { existsSync, readFileSync } = await import("node:fs");
+    assert.ok(existsSync(pidFile), "stderr-only orphan child must start before timeout");
+    orphanPid = Number(readFileSync(pidFile, "utf8").trim());
     let alive = true;
     try { process.kill(orphanPid, 0); } catch { alive = false; }
     assert.equal(alive, false);
   } finally {
+    if (orphanPid) {
+      try { process.kill(orphanPid, "SIGKILL"); } catch { /* already gone */ }
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -1331,11 +1337,11 @@ test("win32 integration: .cmd wrapper in spaced path round-trips special args, -
   const bat = join(dir, "my wrapper.cmd");
   writeFileSync(
     bat,
-    `@echo off\r\n"${process.execPath}" -e "if(process.argv.includes('--version')){console.log('1.5.17');process.exit(0);}console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+    `@echo off\r\n"${process.execPath}" -e "if(process.argv.includes('--version')){console.log('1.5.17');process.exit(0);}console.log(JSON.stringify(process.argv.slice(1)))" -- %*\r\n`,
   );
   const specialArgs = ["acp", "--dir", "C:\\a b\\c&d", "100%PATH%ok", "!OS!", 'a"b', "x|y<z>", ""];
   const { stdout } = await execLaunch(bat, specialArgs, {
-    env: {}, // scoped env without ComSpec or PATH
+    env: { PATH: "SHOULD_NOT_EXPAND", OS: "SHOULD_NOT_EXPAND" }, // omits ComSpec/SystemRoot while proving %PATH%/!OS! are not expanded
     timeout: 5000,
     maxBuffer: 65536,
   });
@@ -1351,13 +1357,19 @@ test("win32 integration: .cmd wrapper in spaced path round-trips special args, -
     hangBat,
     `@echo off\r\n"${process.execPath}" -e "require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)"\r\n`,
   );
-  await assert.rejects(execLaunch(hangBat, [], { env: {}, timeout: 300, maxBuffer: 8192 }));
-  const { existsSync, readFileSync } = await import("node:fs");
-  if (existsSync(pidFile)) {
-    const childPid = Number(readFileSync(pidFile, "utf8").trim());
+  let childPid: number | undefined;
+  try {
+    await assert.rejects(execLaunch(hangBat, [], { env: {}, timeout: 1200, maxBuffer: 8192 }));
+    const { existsSync, readFileSync } = await import("node:fs");
+    assert.ok(existsSync(pidFile), "hang.cmd child must start before timeout");
+    childPid = Number(readFileSync(pidFile, "utf8").trim());
     let alive = true;
     try { process.kill(childPid, 0); } catch { alive = false; }
     assert.equal(alive, false);
+  } finally {
+    if (childPid) {
+      try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+    }
   }
 });
 ```
