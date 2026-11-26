@@ -1355,11 +1355,11 @@ test("win32 integration: .cmd wrapper in spaced path round-trips special args, -
   const pidFile = join(dir, "hang.pid");
   writeFileSync(
     hangBat,
-    `@echo off\r\n"${process.execPath}" -e "require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)"\r\n`,
+    `@echo off\r\n"${process.execPath}" -e "require('node:fs').writeFileSync(process.env.PID_FILE,String(process.pid));setInterval(()=>{},1000)"\r\n`,
   );
   let childPid: number | undefined;
   try {
-    await assert.rejects(execLaunch(hangBat, [], { env: {}, timeout: 1200, maxBuffer: 8192 }));
+    await assert.rejects(execLaunch(hangBat, [], { env: { PID_FILE: pidFile }, timeout: 1200, maxBuffer: 8192 }));
     const { existsSync, readFileSync } = await import("node:fs");
     assert.ok(existsSync(pidFile), "hang.cmd child must start before timeout");
     childPid = Number(readFileSync(pidFile, "utf8").trim());
