@@ -471,17 +471,24 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
   assert.match((await stopWindowsTree(deniedSurvivor.ops, 0)) ?? "", /系统拒绝信号/);
   assert.deepEqual(deniedSurvivor.calls, ["forceKillPid:7001", "forceKillPid:7002"]);
 
-  // Survivor ignores forceKillPid ("ok" but remains alive) -> returns safe bounded cleanup diagnostic
+  // Survivor ignores forceKillPid ("ok" but remains alive) even with closed pipes -> returns safe bounded cleanup diagnostic
+  let stuckRootAlive = true;
   const stuckSurvivor = makeWinOps({
-    rootExited: () => true,
-    rootExitedAt: () => 9_900,
-    isAlive: (pid) => pid === 7001,
+    isAlive: (pid) => (pid === 5000 ? stuckRootAlive : pid === 7001),
     hasOpenPipes: () => false,
+    taskkillTree: async () => {
+      stuckRootAlive = false;
+      return "not_found"; // exitRace = true -> enters Phase 3 with closed pipes
+    },
     listProcesses: async () => [{ pid: 7001, parentPid: 5000, createdAtMs: 9_500 }],
     taskkillPids: async () => "ok",
-    forceKillPid: () => "ok",
+    forceKillPid: (pid) => {
+      stuckSurvivor.calls.push(`forceKillPid:${pid}`);
+      return "ok";
+    },
   });
-  assert.ok(await stopWindowsTree(stuckSurvivor.ops, 0));
+  assert.ok(await stopWindowsTree(stuckSurvivor.ops, 40));
+  assert.deepEqual(stuckSurvivor.calls, ["forceKillPid:7001"]);
 
   // listProcesses returns undefined -> safe diagnostic iff hasOpenPipes()
   const cimFailOpen = makeWinOps({
