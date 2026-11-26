@@ -447,17 +447,29 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
   assert.equal(await stopWindowsTree(survivor.ops, 0, 6000), undefined);
   assert.deepEqual(survivor.calls, ["forceKillPid:7001"]);
 
-  // Survivor returns denied while isAlive -> safe Chinese permission error
+  // Survivor returns denied while isAlive -> still force-kills remaining killable survivors, then returns permission error
+  let secondAlive = true;
   const deniedSurvivor = makeWinOps({
     rootExited: () => true,
     rootExitedAt: () => 9_900,
-    isAlive: (pid) => pid === 7001,
+    isAlive: (pid) => pid === 7001 || (pid === 7002 && secondAlive),
     hasOpenPipes: () => true,
-    listProcesses: async () => [{ pid: 7001, parentPid: 5000, createdAtMs: 9_500 }],
+    listProcesses: async () => [
+      { pid: 7001, parentPid: 5000, createdAtMs: 9_500 },
+      { pid: 7002, parentPid: 5000, createdAtMs: 9_510 },
+    ],
     taskkillPids: async () => "denied",
-    forceKillPid: () => "denied",
+    forceKillPid: (pid) => {
+      deniedSurvivor.calls.push(`forceKillPid:${pid}`);
+      if (pid === 7002) {
+        secondAlive = false;
+        return "ok";
+      }
+      return "denied";
+    },
   });
   assert.match((await stopWindowsTree(deniedSurvivor.ops, 0)) ?? "", /系统拒绝信号/);
+  assert.deepEqual(deniedSurvivor.calls, ["forceKillPid:7001", "forceKillPid:7002"]);
 
   // Survivor ignores forceKillPid ("ok" but remains alive) -> returns safe bounded cleanup diagnostic
   const stuckSurvivor = makeWinOps({
@@ -776,11 +788,13 @@ export async function stopWindowsTree(
     const chunk = descendants.slice(i, i + TASKKILL_BATCH_SIZE);
     await ops.taskkillPids(chunk, Math.min(2000, remaining()));
   }
+  let permissionDenied = false;
   for (const pid of descendants) {
     if (!ops.isAlive(pid)) continue;
     if (ops.forceKillPid(pid) === "denied" && ops.isAlive(pid))
-      return PERMISSION_ERROR;
+      permissionDenied = true;
   }
+  if (permissionDenied) return PERMISSION_ERROR;
   await pollUntil(
     () => descendants.every((pid) => !ops.isAlive(pid)) && !ops.hasOpenPipes(),
     200,
