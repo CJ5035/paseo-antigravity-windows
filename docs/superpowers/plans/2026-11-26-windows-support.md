@@ -333,9 +333,9 @@ test("stopWindowsTree Phase 3 handles mid-query PID reuse when rootExited lags, 
       rootAlive = true; // recycled mid-query!
       reuse.advance(500);
       return [
-        { pid: 5000, parentPid: 4, createdAtMs: 10_200 },
+        { pid: 5000, parentPid: 4, createdAtMs: 10_080 }, // within effectiveExitedAt (10_060) + 100 so only rootReused catches it
         { pid: 7001, parentPid: 5000, createdAtMs: 9_500 }, // legit
-        { pid: 7002, parentPid: 5000, createdAtMs: 10_210 }, // child of recycled root
+        { pid: 7002, parentPid: 5000, createdAtMs: 10_090 }, // child of recycled root
       ];
     },
     taskkillPids: async (pids) => {
@@ -1119,6 +1119,12 @@ test("prepareLaunch posix returns direct detached spawn", () => {
 
 test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable exts/relative PATH, and prevents CWD hijack", () => {
   const files = new Set([
+    "agy.cmd", // decoy for "." PATH entry (must be skipped!)
+    "bin\\agy.cmd", // decoy for ".\\bin" PATH entry (must be skipped!)
+    "\\bin\\agy.cmd", // decoy for "\\bin" PATH entry (must be skipped!)
+    "C:bin\\agy.cmd", // decoy for "C:bin" PATH entry (must be skipped!)
+    "missing.exe", // decoy for "." PATH entry on missing-command test
+    "bin\\missing.exe", // decoy for ".\\bin" PATH entry on missing-command test
     "C:\\early\\agy", // extensionless POSIX script in earlier PATH dir (must be skipped!)
     "C:\\npm\\agy", // extensionless #!/bin/sh shim
     "C:\\npm\\agy.cmd",
