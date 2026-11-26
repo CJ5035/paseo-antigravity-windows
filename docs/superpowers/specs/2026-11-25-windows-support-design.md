@@ -46,12 +46,12 @@ provider.ts / usage.ts / cli-version.ts / transport.ts
 | :--- | :--- | :--- |
 | `server/platform.ts` | New | `mergeEnv`, `getEnv`, `prepareLaunch` (`.exe` direct vs `.cmd`/`.bat` via `ComSpec`), `escapeCmdArg`, `execLaunch` |
 | `server/process-group.ts` | Modify | Keep POSIX `stopGroup` untouched; add DI-testable `stopWindowsTree`, `findWindowsDescendants`, `parseWindowsCreationDate`; dispatch in `stopProcessGroup` |
-| `server/transport.ts` | Modify | Remove `win32` hard throw; spawn via `prepareLaunch` + `mergeEnv` + `windowsHide: true`; wire `spawnedAt`, `rootExited`, `rootExitedAt`, `hasOpenPipes`, and Windows paused-stdout drain deferral |
+| `server/transport.ts` | Modify | Remove `win32` hard throw; spawn via `prepareLaunch` + `mergeEnv` + `windowsHide: true`; wire `spawnedAt`, `rootExited`, `rootExitedAt`, `hasOpenPipes`, Windows paused-stdout drain deferral, and clean-exit pipe settle |
 | `server/session-cwd.ts` | Modify | Platform-aware path separator splitting, Windows absolute-path guard (drive or strict UNC only), cross-platform `fileURLToPath` |
 | `server/usage.ts` | Modify | Case-insensitive env lookup (`ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME` → `homedir()`), platform-aware `path.join`/`path.resolve`, Windows lowercase `accountKey`, `mergeEnv`, `execLaunch` |
 | `server/cli-version.ts` | Modify | Use `execLaunch` for `--version` checks |
 | `server/provider.ts` | Modify | Use `execLaunch` in `installation.inspect`, `getEnv` for `SSH_*` detection |
-| `tests/*.test.ts` & `scripts/*.ts` | Modify / Add | Fix macOS/POSIX hardcoded test assumptions (including `transport-regression`, `status-usage`, `stream-pressure`, `session-cwd`, `lifecycle`, `transport`, `provider`); add Windows unit & integration tests |
+| `tests/*.test.ts` & `scripts/*.ts` | Modify / Add | Fix macOS/POSIX hardcoded test assumptions (`transport`, `transport-regression`, `provider`, `lifecycle`, `status-usage`, `stream-pressure`, `session-cwd`, `live-session-cwd`); add Windows unit & integration tests |
 | `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `VALIDATION.md` | Modify | Update OS requirements, process cleanup documentation, known boundaries, and validation records |
 
 ---
@@ -74,14 +74,16 @@ provider.ts / usage.ts / cli-version.ts / transport.ts
   - **POSIX**: returns `{ command, args: [...args], spawnOptions: { shell: false, detached: true } }`.
   - **Windows**:
     1. Reject `\0` in `command` or any `arg` immediately.
-    2. **Executable resolution** (handles `.exe`, `.cmd`/`.bat`, extensionless paths, dotted basenames like `agy.dev` → `agy.dev.cmd`, quoted `PATH` entries, and prevents `cwd` hijacking):
+    2. **Executable resolution** (handles `.exe`, `.cmd`/`.bat`, npm/pnpm/scoop side-by-side `#!/bin/sh` + `.cmd` shims, extensionless paths, dotted basenames like `agy.dev` → `agy.dev.cmd`, quoted `PATH` entries, and prevents `cwd` hijacking):
        - Helper `isRegularFile(filePath)`: returns `true` only when `statSync(filePath).isFile()` succeeds (never matches directories).
        - Parse `PATHEXT` from `getEnv(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD"` (split on `;`, trim, drop empty entries).
-       - Helper `probeWithPathExt(basePath)`:
-         1. If `isRegularFile(basePath)` is `true`, return `basePath` (exact file match).
-         2. Otherwise, unless `basePath` already ends with one of the `PATHEXT` extensions (case-insensitive), iterate `ext` in `PATHEXT` and return the first `basePath + ext` where `isRegularFile(...)` is `true`.
-       - **Path-qualified `command`** (contains `/`, `\`, or drive prefix `/^[A-Za-z]:/`): resolve via `path.win32.resolve(options?.cwd ?? process.cwd(), command)` and run `probeWithPathExt(resolved)` — **never search `PATH`**.
-       - **Bare `command`** (no path separator or drive prefix): iterate entries of `getEnv(env, "PATH") ?? ""` split on `;`, strip surrounding `"` from each entry, skip empty entries, and return the first match from `probeWithPathExt(path.win32.join(dir, command))`.
+       - Helper `hasPathExt(filePath)`: returns `true` if `filePath` ends with any entry in `PATHEXT` (case-insensitive).
+       - Helper `probeWithPathExt(basePath, allowExactFallback)`:
+         1. If `hasPathExt(basePath)` is `true`: check `isRegularFile(basePath)` only.
+         2. Otherwise, **always probe `PATHEXT` first**: iterate `ext` in `PATHEXT` and return the first `basePath + ext` where `isRegularFile(...)` is `true`. (Prevents extensionless POSIX `#!/bin/sh` shim files installed alongside `.cmd` wrappers by npm/pnpm/scoop/Git-Bash from shadowing `.exe`/`.cmd` and crashing `CreateProcessW` with `ENOEXEC`.)
+         3. Only if no `PATHEXT` candidate matches AND `allowExactFallback` is `true`, check `isRegularFile(basePath)` (supports custom renamed PE binaries like `C:\custom\agy.bin`).
+       - **Path-qualified `command`** (contains `/`, `\`, or drive prefix `/^[A-Za-z]:/`): resolve via `path.win32.resolve(options?.cwd ?? process.cwd(), command)` and call `probeWithPathExt(resolved, true)` — **never search `PATH`**.
+       - **Bare `command`** (no path separator or drive prefix): iterate entries of `getEnv(env, "PATH") ?? ""` split on `;`, strip surrounding `"` from each entry, skip empty entries, and call `probeWithPathExt(path.win32.join(dir, command), false)`. First match wins (an extensionless POSIX script in an earlier `PATH` directory will never shadow a valid `.exe`/`.cmd` in a later directory).
        - Let `resolvedCommand = match ?? command`.
     3. **Direct executable (non-`.cmd`/`.bat`, e.g. official `agy.exe`)**:
        - Return `{ command: resolvedCommand, args: [...args], spawnOptions: { shell: false, detached: false, windowsHide: true } }`.
@@ -94,7 +96,14 @@ provider.ts / usage.ts / cli-version.ts / transport.ts
          - Each argument (`escapeCmdArg`):
            1. Escape backslashes preceding quotes (`(\\*)"` → `$1$1\"`) and trailing backslashes (`(\\*)$` → `$1$1`), then wrap in `"..."` (standard Win32 `CommandLineToArgvW` quoting).
            2. Apply `s.replace(/([()%!^"<>&|])/g, "^$1")` **twice** (first pass survives `cmd.exe /c`, second pass survives batch `%*` re-parsing; `^` also escapes `"` so `cmd.exe` treats all metacharacters as unquoted and strips every `^` before handing the exact original string to the wrapped executable).
-       - Resolve `comSpec = getEnv(env, "ComSpec") || "cmd.exe"`.
+       - Resolve `comSpec` without falling back to hijacked/missing bare `"cmd.exe"` under scoped `PATH`:
+         ```ts
+         const systemRoot = getEnv(env, "SystemRoot") || getEnv(process.env, "SystemRoot");
+         const comSpec =
+           getEnv(env, "ComSpec") ||
+           getEnv(process.env, "ComSpec") ||
+           (systemRoot ? path.win32.join(systemRoot, "System32", "cmd.exe") : "cmd.exe");
+         ```
        - Return `{ command: comSpec, args: ["/d", "/v:off", "/s", "/c", `"${commandLine}"`], spawnOptions: { shell: false, detached: false, windowsHide: true, windowsVerbatimArguments: true } }`.
          - `/d` disables `AutoRun` registry commands; **`/v:off` explicitly disables DelayedExpansion** even when enabled in the host Windows registry (preventing `!VAR!` expansion).
 
@@ -104,13 +113,16 @@ Used by `cli-version.ts` (`--version`), `usage.ts` (`-p /usage --output-format j
 - **Windows**:
   1. **Pre-aborted signal check**: If `signal?.aborted` is already `true` before spawning, reject immediately with a safe `AbortError` (`error.name = "AbortError"`, `error.cause === undefined`, never echoing `signal.reason`).
   2. **Environment isolation**: Normalize caller-supplied `launch.env` via `mergeEnv(env, {})` without injecting unrelated host `process.env` variables (preserving `execCommand`'s environment isolation contract).
-  3. **Execution & buffering**: Resolve via `prepareLaunch(command, args, normalizedEnv, { cwd })` and spawn with `stdio: ["ignore", "pipe", "pipe"]`, `windowsHide: true`, capturing `const spawnedAt = Date.now()` before `spawn`.
-     - Accumulate `stdout` chunks while tracking **byte length** (`chunk.byteLength`, not UTF-16 `.length`) against `maxBuffer`.
+  3. **Execution, error handling & buffering**: Resolve via `prepareLaunch(command, args, normalizedEnv, { cwd })` and spawn with `stdio: ["ignore", "pipe", "pipe"]`, `windowsHide: true`, capturing `const spawnedAt = Date.now()` before `spawn`.
+     - Attach `child.once("error", ...)` to clean up timers/listeners and reject with a fixed safe error (preventing unhandled `'error'` crashes on `ENOENT`/`EINVAL`).
+     - Maintain `let settled = false` and `let aborting = false`.
+     - Accumulate `stdout` chunks as `Buffer[]` (only while `!aborting && !settled`), tracking **byte length** (`chunk.byteLength`, not UTF-16 `.length`) against `maxBuffer`, and decode once on completion via `Buffer.concat(stdoutChunks).toString("utf8")` (preserving split multi-byte UTF-8 sequences).
      - Drain `stderr` while tracking its byte length against `maxBuffer` without retaining raw `stderr` text in memory (prevents both OS pipe deadlock and OOM while ensuring `stderr` can never leak into error messages).
-     - Track `exitedAt` on `child.once("exit")` and `stdoutEnded` on `child.stdout.once("end")`.
-  4. **Completion**: Settle success on `child.once("close", (code, signalName) => ...)` (guaranteeing stdout is fully drained on Windows even when `"exit"` precedes stdout `"end"`). Resolve `{ stdout }` only when `code === 0 && signalName === null`; otherwise reject with a fixed safe error (never echoing stdout/stderr/cause).
+     - Track `exitedAt` on `child.once("exit")`, `stdoutEnded` on `child.stdout.once("end")`, and `stderrEnded` on `child.stderr.once("end")`.
+     - Arm the `timeout` timer with `.unref()` so a lingering handle cannot keep the event loop alive.
+  4. **Completion**: Settle success on `child.once("close", (code, signalName) => ...)` (guaranteeing stdout is fully drained on Windows even when `"exit"` precedes stdout `"end"`). Always clear the timeout timer and `signal?.removeEventListener("abort", onAbort)` on every exit/error/abort path. Resolve `{ stdout }` only when `!aborting && code === 0 && signalName === null`; otherwise reject with a fixed safe error (never echoing stdout/stderr/cause).
   5. **Timeout / `maxBuffer` / `AbortSignal` cleanup**:
-     - Trigger a single idempotent abort/cleanup path: remove the `signal` `"abort"` listener, clear the timeout timer, call `await stopProcessGroup(child.pid, 0, { spawnedAt, rootExited: () => exitedAt !== undefined, rootExitedAt: () => exitedAt, hasOpenPipes: () => !stdoutEnded })` (`graceMs = 0` because `stdin` is `"ignore"` so polling stdin EOF is pointless; `hasOpenPipes` ensures `.cmd` children holding stdout open are reaped if the wrapper exited early), then destroy `stdout`/`stderr` and reject with a safe error (`AbortError` when triggered by `signal`).
+     - Enter a single idempotent abort path: set `aborting = true` immediately (halting further chunk buffering and blocking `"close"` from double-settling), remove the `signal` `"abort"` listener, clear the timeout timer, call `await stopProcessGroup(child.pid, 0, { spawnedAt, rootExited: () => exitedAt !== undefined || child.exitCode !== null || child.signalCode !== null, rootExitedAt: () => exitedAt, hasOpenPipes: () => !stdoutEnded || !stderrEnded })` (`graceMs = 0` because `stdin` is `"ignore"`; checking both `!stdoutEnded || !stderrEnded` guarantees `.cmd` descendants holding either stdout or stderr open are reaped if the wrapper exited early), then destroy `stdout`/`stderr` and reject with a safe error (`AbortError` with `cause === undefined` when triggered by `signal`).
 
 ---
 
@@ -177,38 +189,46 @@ Used by `cli-version.ts` (`--version`), `usage.ts` (`-p /usage --output-format j
   - Default `graceMs`: **1000ms on POSIX** (unchanged), **300ms on Windows** (any ACP/stdio process honoring stdin EOF exits in <60ms; processes ignoring stdin EOF will never exit from waiting longer, so 300ms saves 700ms on forced closes while remaining 10× longer than the 30ms write-release check in `tests/stop-pressure.test.ts`).
 
 #### Windows 3-Phase Shutdown Flow (Single Overall Deadline Budget)
-Let `deadline = ops.now() + Math.max(graceMs, budgetMs)` and `remaining = () => Math.max(0, deadline - ops.now())`.
+Let `deadline = ops.now() + Math.max(graceMs, budgetMs)`, `remaining = () => Math.max(0, deadline - ops.now())`, and `rootGone = () => ops.rootExited() || !ops.isAlive(ops.rootPid)`.
 
 ```text
-close() -> rejectPendingWrite() -> child.stdin.destroy() -> [if paused: resume & settle] -> stopProcessGroup(...)
-                                                                                                   │
-                                          ┌────────────────────────────────────────────────────────┴──────────────────────────────────┐
-                                    [Phase 1] !rootExited() && isAlive(rootPid)?                                                      │ No (leader exited)
-                                          │ Yes                                                                                       │
-                                          ▼                                                                                           │
-                        Poll (rootExited() || !isAlive(rootPid)) up to graceMs (20ms step)                                            │
-                           ├─ Root exited & !hasOpenPipes() ──► return undefined (0 external spawns!)                                 │
-                           ├─ Root exited & hasOpenPipes()  ───────────────────────────────────────────────────────────────┐          │
-                           └─ Still alive after graceMs                                                                    │          │
-                                          │                                                                                │          │
-                                          ▼                                                                                │          │
-                        [Phase 2] taskkill /T /F /PID <rootPid> (timeout = min(2500ms, remaining))                         │          │
-                           ├─ "ok" -> poll gone up to min(200ms, remaining)                                                │          │
-                           │    ├─ Gone & !hasOpenPipes() ──► return undefined                                             │          │
-                           │    ├─ Gone & hasOpenPipes()  ─────────────────────────────────────────────────────────────────┤          │
-                           │    └─ Still alive ──► fallback forceKillPid(rootPid) ──► (if alive: return denied; else Ph3)  │          │
-                           ├─ "not_found" & (rootExited() || !isAlive(rootPid)) (exit race) ───────────────────────────────┤          │
-                           └─ "denied" -> fallback forceKillPid(rootPid)                                                   │          │
-                                ├─ Still alive (!rootExited() && isAlive(rootPid)) ──► return safe permission error        │          │
-                                └─ Gone ──► always fall through to Phase 3 (forceKillPid only kills root, not children!)   │          │
-                                                                                                                           ▼          ▼
-                                                       [Phase 3] Need orphan sweep? (hasOpenPipes() || exit race || usedForceKillPid)
-                                                          ├─ No  ──► return undefined
-                                                          └─ Yes ──► PowerShell read-only CIM query (timeout = min(4500ms, remaining), 4MB maxBuffer)
-                                                                       ├─ Success -> findWindowsDescendants(...)
-                                                                       │    ├─ Descendants found -> taskkill /T /F /PID ... (timeout = min(2000ms, remaining), fallback forceKillPid)
-                                                                       │    └─ No descendants -> return undefined
-                                                                       └─ Query failed/timeout -> if hasOpenPipes(), return safe diagnostic; else undefined
+close() -> rejectPendingWrite() -> child.stdin.destroy() -> [resume paused stdout + 50ms pipe settle if root exited] -> stopProcessGroup(...)
+                                                                                                                               │
+                                        ┌──────────────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────┐
+                                  [Phase 1] !rootGone()?                                                                                                          │ No (leader already exited)
+                                        │ Yes                                                                                                                     │
+                                        ▼                                                                                                                         │
+                      Poll (rootGone() && !hasOpenPipes()) up to graceMs (20ms step)                                                                              │
+                         ├─ rootGone() && !hasOpenPipes() ──► return undefined (0 external spawns!)                                                               │
+                         ├─ rootGone() && hasOpenPipes()  ──► brief pipe settle: poll !hasOpenPipes() up to min(50ms, remaining)                                  │
+                         │    ├─ !hasOpenPipes() ──► return undefined (0 external spawns!)                                                                        │
+                         │    └─ hasOpenPipes()  ──────────────────────────────────────────────────────────────────────────────────────────────────────┐          │
+                         └─ Still alive (!rootGone()) after graceMs                                                                                    │          │
+                                        │                                                                                                              │          │
+                                        ▼                                                                                                              │          │
+                      [Phase 2] if remaining() > 0: taskkill /T /F /PID <rootPid> (timeout = min(2500ms, remaining)) else "denied"                     │          │
+                         ├─ "ok" -> poll (rootGone() && !hasOpenPipes()) up to min(200ms, remaining)                                                   │          │
+                         │    ├─ rootGone() && !hasOpenPipes() ──► return undefined (0 PowerShell spawns!)                                             │          │
+                         │    ├─ rootGone() && hasOpenPipes()  ────────────────────────────────────────────────────────────────────────────────────────┤          │
+                         │    └─ Still alive (!rootGone()) ──► route to forceKillPid fallback below                                                    │          │
+                         ├─ "not_found" && rootGone() (exit race) ─────────────────────────────────────────────────────────────────────────────────────┤          │
+                         └─ "denied" OR ("not_found" && !rootGone()) -> synchronous forceKillPid(rootPid)                                              │          │
+                              ├─ Still alive (!rootGone()) ──► return safe permission error                                                            │          │
+                              └─ Gone (rootGone()) ──► poll !hasOpenPipes() up to min(50ms, remaining); fall through to Phase 3 (single-PID kill!)     │          │
+                                                                                                                                                       ▼          ▼
+                                                     [Phase 3] Need orphan sweep? (hasOpenPipes() || exit race || usedForceKillPid)
+                                                        ├─ No  ──► return undefined
+                                                        └─ Yes ──► if remaining() <= 0: return safe diagnostic iff hasOpenPipes(), else undefined
+                                                                   else PowerShell read-only CIM query (timeout = min(4500ms, remaining), 4MB maxBuffer)
+                                                                     ├─ Success -> descendants = findWindowsDescendants(...)
+                                                                     │    ├─ Empty -> return undefined
+                                                                     │    └─ Non-empty ->
+                                                                     │         1. While remaining() > 0: batch taskkillPids(chunk<=100, min(2000ms, remaining))
+                                                                     │            (exit 128/"not_found" is non-fatal: /T or prior exit may have already reaped later PIDs)
+                                                                     │         2. Scan every descendant with isAlive(pid); for any survivor run synchronous forceKillPid(pid)
+                                                                     │            (even if remaining() === 0). If any returns "denied" while still isAlive(pid),
+                                                                     │            return safe Chinese permission error; otherwise return undefined.
+                                                                     └─ Query failed/timeout -> return safe diagnostic iff hasOpenPipes(), else undefined
 ```
 
 #### Critical Invariants
@@ -218,20 +238,22 @@ close() -> rejectPendingWrite() -> child.stdin.destroy() -> [if paused: resume &
      - If a live row currently exists with `p.pid === rootPid`, its `createdAtMs` marks the reuse time (`reusedAt`); reject any direct child of `rootPid` with `child.createdAtMs >= reusedAt`.
      - If `rootExitedAt !== undefined`, reject any direct child of `rootPid` with `child.createdAtMs > rootExitedAt + skewMs` (an exited parent cannot spawn new direct children after exit).
      - For all descendants (direct and indirect), require `createdAtMs >= spawnedAt - skewMs` (default `skewMs = 2000`), skip `selfPid` (the Paseo daemon), and maintain a `visited` set to break cycles (such as Windows PID 0 `ParentProcessId === 0`).
-2. **Exact `isAlive` & `taskkill` error mapping (locale-independent)**:
+2. **Pipe-EOF settle prevents spurious PowerShell CIM spawns**:
+   - On Windows libuv, `exit` / `ESRCH` commonly precedes `stdout`/`stderr` `"end"` by a few milliseconds (especially during output floods like `tests/stream-pressure.test.ts`). Polling `rootGone() && !hasOpenPipes()` inside Phase 1 (plus a 50ms pipe settle if root exited right at the end of `graceMs`) and Phase 2's 200ms window ensures drained pipes settle to `"end"` cleanly without ever invoking PowerShell CIM.
+3. **Exact `isAlive` & `taskkill` error mapping (locale-independent)**:
    - `isAlive(pid)`: returns `false` **only** when `process.kill(pid, 0)` throws `ESRCH`; returns `true` on success or `EPERM` (process exists under a restricted token).
-   - `taskkillTree` / `taskkillPids`: never parse localized stderr text. Map exit code `0` → `"ok"`, exit code `128` → `"not_found"`, and any other exit code, timeout, or spawn `"error"` → `"denied"`.
+   - `taskkillTree` / `taskkillPids`: never parse localized stderr text. Map exit code `0` → `"ok"`, exit code `128` → `"not_found"`, and any other exit code, timeout, or spawn `"error"` → `"denied"`. Batch `taskkillPids` in chunks of at most **100 PIDs** per invocation so command-line length stays well under Win32's 32KB `lpCommandLine` limit.
    - Always resolve system binaries from `%SystemRoot%\System32\taskkill.exe` and `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` (falling back to bare names only if missing) and spawn them with host `process.env` (never `launch.env`), `stdio: ["ignore", "pipe", "pipe"]`, `windowsHide: true`.
-3. **Constrained Language Mode & PS 5.1 safe CIM query**:
+4. **Constrained Language Mode & PS 5.1 safe CIM query**:
    - Execute `powershell.exe` with `["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Select-Object ProcessId,ParentProcessId,CreationDate)"]`.
    - `-NoProfile` prevents user `$PROFILE` banners from corrupting JSON stdout.
    - `$ErrorActionPreference='Stop'` ensures `CimException` fails with a non-zero exit code instead of exiting `0` with empty stdout.
    - `ConvertTo-Json -Compress -InputObject @(...)` avoids PowerShell 5.1's pipeline array-unwrapping quirk (0/1 items), and TypeScript parsing still defensively accepts either a JSON array or a single object.
-   - `parseWindowsCreationDate` supports both Windows PowerShell 5.1 `"/Date(<ms>)/"` (including optional timezone offset `"/Date(<ms>[+-]HHMM)/"`) and PowerShell 7+ ISO-8601 strings; rows with `null` or unparseable `CreationDate` (e.g., protected system processes) are skipped individually rather than failing the snapshot.
-4. **Unified bounded shutdown budget**:
-   - Every external command in `stopWindowsTree` shares a single overall `budgetMs` (default **6000ms**): `taskkill` is capped at `min(2500ms, remaining)`, Phase 3 CIM at `min(4500ms, remaining)` with a **4 MB** stdout `maxBuffer` (typical process tables are 55–200 KB; idle cold-start is ~1.6s), and descendant `taskkill` at `min(2000ms, remaining)`. All timers call `.unref()` and hard-kill hung helper processes on timeout.
-5. **Fast path optimization**:
-   - Clean exits where the root process terminates on stdin EOF and stdout closes incur **zero** `taskkill` and **zero** PowerShell process spawns.
+   - `parseWindowsCreationDate` supports Windows PowerShell 5.1 `"/Date(<ms>)/"` (with optional timezone offset `"/Date(<ms>[+-]HHMM)/"`), ETS-wrapped `{ value: "/Date(<ms>)/" }` objects, and PowerShell 7+ ISO-8601 strings; rows with `null` or unparseable `CreationDate` (e.g., protected system processes) are skipped individually rather than failing the snapshot.
+5. **Unified bounded shutdown budget**:
+   - Every external command in `stopWindowsTree` shares a single overall `budgetMs` (default **6000ms**): `taskkill` is capped at `min(2500ms, remaining)`, Phase 3 CIM at `min(4500ms, remaining)` with a **4 MB** stdout `maxBuffer` (typical process tables are 55–200 KB; idle cold-start is ~1.6s), and descendant `taskkill` at `min(2000ms, remaining)`. When `remaining() <= 0`, external commands are skipped while synchronous `forceKillPid` still executes on any known live targets. All timers call `.unref()` and hard-kill hung helper processes on timeout.
+6. **Fast path optimization**:
+   - Clean exits where the root process terminates on stdin EOF and stdout/stderr close incur **zero** `taskkill` and **zero** PowerShell process spawns.
 
 ---
 
@@ -240,12 +262,17 @@ close() -> rejectPendingWrite() -> child.stdin.destroy() -> [if paused: resume &
 1. Remove lines 61–62 (`if (process.platform === "win32") throw ...`).
 2. Capture `const spawnedAt = Date.now()` before `spawn`; track `let exitedAt: number | undefined;` set inside `child.once("exit", ...)`.
 3. Resolve command/args via `prepareLaunch(launch.command, launch.args, mergedEnv, { cwd: context.cwd })` where `mergedEnv = mergeEnv(launch.env, context.env)`.
-4. Wire `stopProcessGroup(child.pid, undefined, { spawnedAt, rootExited: () => exitedAt !== undefined || child.exitCode !== null || child.signalCode !== null, rootExitedAt: () => exitedAt, hasOpenPipes: () => !child.stdout.readableEnded })`.
-5. **Preserve unread frames under slow-consumer backpressure on Windows (`drainThenClose` & `close`)**:
-   - **In `drainThenClose()` (Windows only)**: When `child` exits while `child.stdout.isPaused()` (consumer backpressure with buffered unread frames), do **not** run `stopOwned()` (which would spawn PowerShell CIM and risk discarding buffered frames if CIM fails/times out). Instead, set `drainDeferred = true` and re-arm `drainThenClose()` in `stream.readable.pull()` once `child.stdout.resume()` is called. If no descendant holds stdout open, resuming delivers the buffered frames and emits `'end'` (`endOutput()`) immediately with zero PowerShell spawns; if a descendant truly holds stdout open, `drainThenClose()` triggers Phase 3 1000ms after resume.
-   - **In `close()` (Windows only)**: After setting `closed = true`, calling `rejectPendingWrite?.()`, and destroying `child.stdin`, if `child.stdout.isPaused()` (consumer is already closed so unread bytes are unneeded), call `child.stdout.resume()` and, if `rootExited()` is already `true` while `!child.stdout.readableEnded`, race `child.stdout`'s `"end"` event against a short `25ms` settle timer before calling `await stopOwned()`. This lets a paused-but-empty pipe emit `"end"` cleanly and skip Phase 3 PowerShell when zero descendants exist.
-6. Keep `close()` order intact: `rejectPendingWrite?.()` → `child.stdin.destroy()` → (Windows paused-stdout resume/settle) → `await stopOwned()` → destroy all stdio streams. Blocked stdin writes still release immediately before the shutdown grace period, identical to POSIX.
-7. **Exit metadata**: Windows exits emit `{ code, signal: null }` (or `signal` when killed via Node), formatted as `（退出码 ${exitInfo.code}）`.
+4. Define `const hasOpenPipes = () => !child.stdout.readableEnded || !child.stderr.readableEnded;` (note `child.stderr.resume()` is already active on line 336; checking both streams ensures `stderr`-only orphans are also reaped while the pipe-settle race below prevents false Phase 3 triggers on normal clean exits).
+5. Wire `stopProcessGroup(child.pid, undefined, { spawnedAt, rootExited: () => exitedAt !== undefined || child.exitCode !== null || child.signalCode !== null, rootExitedAt: () => exitedAt, hasOpenPipes })`.
+6. **Preserve unread frames under slow-consumer backpressure on Windows (`drainThenClose` & `close`)**:
+   - **In `drainThenClose()` (Windows only)**: Check `child.stdout.isPaused()` **both** on entry to `drainThenClose()` **and** inside the 1000ms `exitTimer` callback (closing the `exit`-before-`pause` race window!). When `exitTimer` fires, clear `exitTimer = undefined`, bail immediately if `closed || child.stdout.readableEnded`, and if `child.stdout.isPaused()` set `drainDeferred = true` and return without calling `stopOwned()`. In `stream.readable.pull()`, once `child.stdout.resume()` is called while `drainDeferred` is `true`, clear `drainDeferred = false` and re-arm `drainThenClose()`. Thus:
+     - While the slow consumer is paused with unread buffered frames, `stopOwned()` (and PowerShell CIM) is never invoked and unread frames are never discarded.
+     - Once resumed, if no descendant holds stdout open, Node immediately drains buffered frames and emits `"end"` (`endOutput()`), cancelling `exitTimer` with zero PowerShell spawns; if a descendant holds stdout open, `drainThenClose()` triggers Phase 3 1000ms after resume.
+   - **In `close()` (Windows only)**: After setting `closed = true`, calling `rejectPendingWrite?.()`, and destroying `child.stdin`:
+     - If `child.stdout.isPaused()`, call `child.stdout.resume()` (the `data` handler immediately ignores chunks because `closed === true`).
+     - If `rootExited()` is already `true` while `hasOpenPipes()` is `true`, race a promise resolving as soon as `child.stdout.readableEnded && child.stderr.readableEnded` against a `50ms` timer (with `.unref()`, `clearTimeout`, and listener cleanup) before calling `await stopOwned()`. On normal clean exits where `stderr` `"end"` lags `stdout` `"end"` by 1–5ms (or `stdout` was paused), this settles in ~2ms and skips Phase 3 PowerShell completely; on true stdout/stderr-holding orphans, `hasOpenPipes()` remains `true` after 50ms and Phase 3 runs.
+7. Keep `close()` order intact: `rejectPendingWrite?.()` → `child.stdin.destroy()` → (Windows paused-stdout resume & clean-exit pipe settle) → `await stopOwned()` → destroy all stdio streams. Blocked stdin writes still release immediately before the shutdown grace period, identical to POSIX.
+8. **Exit metadata**: Windows exits emit `{ code, signal: null }` (or `signal` when killed via Node), formatted as `（退出码 ${exitInfo.code}）`.
 
 ---
 
@@ -260,7 +287,7 @@ Add an optional `platform: NodeJS.Platform = process.platform` parameter to `nor
    - Pass `{ windows: platform === "win32" }` to `fileURLToPath(cwd, { windows: platform === "win32" })` (supported in Node >= 22.1). On Windows, `file:///C:/Users/foo%20bar` converts cleanly to `C:\Users\foo bar`, while drive-less `file:///` safely throws and is returned unchanged.
 3. **Absolute path guard before percent-decoding & `lstat`/`stat`**:
    - POSIX: keep `path.posix.isAbsolute(cwd)`.
-   - Windows: require a fully qualified Windows path — either drive-letter root (`/^[A-Za-z]:[\\/]/`) or a strict UNC path with non-device, non-percent-encoded host & share (`/^[\\]{2}(?![.?](?:[\\/]|$))[^\\/%]+[\\/][^\\/%]+[\\/]/`). Drive-relative paths (`C:dir%20a`), drive-less root-relative paths (`/dir%20a`, `\dir%20a`), Win32 device/extended namespaces (`\\.\pipe\...`, `\\?\C:\...`), and percent-encoded SMB hostnames (`\\host%20name\share\...`) are left untouched without filesystem probing.
+   - Windows: require a fully qualified Windows path — either drive-letter root (`/^[A-Za-z]:[\\/]/`) or a strict UNC path excluding Win32 device/NT object-manager namespaces (`\\.\`, `\\?\`, `\\??\`) and percent-encoded host/share segments (`/^[\\]{2}(?![.?])[^\\/%?]+[\\/][^\\/%?]+[\\/]/`). Drive-relative paths (`C:dir%20a`), drive-less root-relative paths (`/dir%20a`, `\dir%20a`), device/NT paths (`\\.\pipe\...`, `\\?\C:\...`, `\\??\C:\...`), and percent-encoded SMB hostnames (`\\host%20name\share\...`) are left untouched without filesystem probing.
 
 #### `server/usage.ts`
 1. **Home directory & `accountKey` resolution**:
@@ -286,10 +313,10 @@ Add an optional `platform: NodeJS.Platform = process.platform` parameter to `nor
 ## 4. Error Handling & Security Invariants
 
 1. **No secret / URL / raw stderr leakage**: `execLaunch`, `taskkill`, and Phase 3 CIM queries never echo stdout/stderr/command arguments or `signal.reason` in thrown errors or diagnostics.
-2. **No shell injection or CWD hijacking**: Native `.exe` runs with `shell: false`; `.cmd`/`.bat` resolves full paths (never bare names to `cmd.exe`), rejects `[\r\n\0]` (and `"` in command path), disables `AutoRun` (`/d`) and `DelayedExpansion` (`/v:off`), and double-escapes all `cmd.exe` metacharacters.
-3. **No SMB/UNC probing via `file://` or raw paths**: `session-cwd.ts` rejects non-localhost `file://host/...` authorities, Win32 device namespaces (`\\.\`, `\\?\`), and percent-encoded SMB host/share segments.
+2. **No shell injection or CWD hijacking**: Native `.exe` runs with `shell: false`; `.cmd`/`.bat` resolves full paths via `PATHEXT`-first lookup (never shadowing `.cmd`/`.exe` with extensionless `#!/bin/sh` files, never passing bare names to `cmd.exe`), resolves `ComSpec` from host `%SystemRoot%\System32\cmd.exe` when omitted from scoped `env`, rejects `[\r\n\0]` (and `"` in command path), disables `AutoRun` (`/d`) and `DelayedExpansion` (`/v:off`), and double-escapes all `cmd.exe` metacharacters.
+3. **No SMB/UNC or NT-namespace probing via `file://` or raw paths**: `session-cwd.ts` rejects non-localhost `file://host/...` authorities, Win32 device/NT namespaces (`\\.\`, `\\?\`, `\\??\`), and percent-encoded SMB host/share segments.
 4. **No PID-reuse collateral kill**: `stopWindowsTree` checks `ChildProcess` kernel-handle `rootExited()` before ever killing `rootPid`, and Phase 3 `findWindowsDescendants` enforces `createdAtMs >= spawnedAt - 2000`, `rootExitedAt` / reused-PID upper bounds, `pid !== selfPid`, and cycle detection.
-5. **Bounded shutdown**: `stopWindowsTree` enforces a single overall deadline budget (default **6000ms** across all phases, capping `taskkill` at `min(2500ms, remaining)` and Phase 3 CIM at `min(4500ms, remaining)` with a 4 MB buffer limit) so `close()` and `finished` always settle cleanly.
+5. **Bounded shutdown**: `stopWindowsTree` enforces a single overall deadline budget (default **6000ms** across all phases, capping `taskkill` at `min(2500ms, remaining)` and Phase 3 CIM at `min(4500ms, remaining)` with a 4 MB buffer limit, falling back to synchronous `forceKillPid` if budget expires) so `close()` and `finished` always settle cleanly.
 
 ---
 
@@ -298,45 +325,48 @@ Add an optional `platform: NodeJS.Platform = process.platform` parameter to `nor
 ### 5.1 Adapting Existing Tests for Cross-Platform Execution
 1. **`tests/transport.test.ts`**:
    - Replace hardcoded `{ cwd: "/tmp" }` / expected `"/private/tmp"` with `realpathSync.native(tmpdir())` (avoids Windows 8.3 short-path mismatches like `RUNNER~1`).
-   - Verify `closing is idempotent and kills a SIGTERM-ignoring process` and `cleanup owns descendants even after the launcher exits` pass natively on Windows (exercising Phase 2 `taskkill /T /F` and Phase 3 orphan sweep end-to-end).
+   - Line 64 (`cleanup owns descendants even after the launcher exits`): on Windows, non-detached children inherit libuv's default kill-on-close job and die automatically when the launcher calls `process.exit(0)` (making the test pass vacuously without exercising Phase 3). Pass `detached: process.platform === "win32", windowsHide: true` to the grandchild spawn (keeping `detached: false` on POSIX) AND assert `assert.equal(alive(pid), true)` **before** `await t.close()` so Phase 3 orphan reaping is genuinely verified end-to-end on Windows.
 2. **`tests/transport-regression.test.ts`**:
-   - Line 29: On Windows, `fs.closeSync(0)` does not close the Win32 stdin pipe handle (`EPIPE` never triggers); use `process.stdin.destroy()` on `win32` (preserving `fs.closeSync(0)` on POSIX or using `process.stdin.destroy()` if verified on both).
-   - Lines 49–74 (`slow consumer retains queued output beyond exit drain timeout`): Verified natively on Windows by the paused-stdout `drainThenClose` deferral (zero spurious CIM spawns, all 4×100KB unread frames preserved).
+   - Lines 27–48 (`stdin EPIPE does not discard queued stdout replies`): On Windows Node 22, neither `fs.closeSync(0)` nor `process.stdin.destroy()` triggers `EPIPE` on the parent's stdin write handle while the child stays alive. On `win32`, have the launcher spawn a `detached: true, windowsHide: true` grandchild with `stdio: ['ignore', 'inherit', 'inherit']` and call `process.exit(0)` immediately; the grandchild waits briefly for the launcher exit to close `child.stdin`, prints frame 1 (`ready`), waits, prints frame 2 (`{ final: true }`), and exits. Empirically verified on Node 22.23.4 Windows: parent `stdin.write` deterministically rejects while frame 2 and `stdout end` arrive intact. (POSIX keeps `fs.closeSync(0)` unchanged.)
+   - Lines 49–74 (`slow consumer retains queued output beyond exit drain timeout`): Verified natively on Windows by the paused-stdout `drainThenClose` deferral (both entry and timer-callback checks, zero spurious CIM spawns, all 4×100KB unread frames preserved).
 3. **`tests/provider.test.ts`**:
    - Replace hardcoded `cwd: "/tmp"` with `tmpdir()`.
 4. **`tests/lifecycle.test.ts`**:
-   - For `"signal-term"` (`process.kill(process.pid, "SIGTERM")` inside `fixture.mjs`), expect `"SIGTERM"` on POSIX and `"退出码 1"` on `win32` (Windows `TerminateProcess` exit semantics).
+   - Line 237 (`"signal-term"`): expect `"SIGTERM"` on POSIX and `"退出码 1"` on `win32` (Windows `TerminateProcess` exit semantics).
+   - Line 718 (`SDK close stays bounded even with session/new in flight`, `< 1500ms`): verified natively on Windows via Phase 1 stdin-EOF exit + pipe-EOF settle (zero PowerShell spawns, finishes in <200ms).
 5. **`tests/status-usage.test.ts`**:
-   - Lines 37–45 (`statusTimeoutMs: 150` against `"slow-init"`): On Windows, spawning `node.exe tests/fixture.mjs --version` alone takes ~120ms idle (up to ~250ms under parallel test load), causing `--version` to time out before reaching the ACP handshake. On `win32`, raise `statusTimeoutMs` (e.g., `500ms`) and pass a matching slow-init delay (e.g., `INIT_DELAY_MS` env var in `tests/fixture.mjs`, default `120` on POSIX, `600` on `win32`) so the test deterministically completes `--version` and times out in the `"ACP 握手"` phase.
+   - Lines 31–36 (`"slow-init"` expecting `available: true`): raise `statusTimeoutMs` on `win32` from `1000` to `2000` (keeping `1000` on POSIX) to prevent parallel-test CPU contention flakes when spawning two `node.exe` processes (`--version` + ACP).
+   - Lines 37–45 (`"init-hang"` expecting timeout in `"ACP 握手"`): raise `statusTimeoutMs` on `win32` from `150` to `500` (keeping `150` on POSIX, and leaving `tests/fixture.mjs` unchanged) so `--version` (~120–250ms under parallel load) completes reliably and the timeout deterministically fires in `"ACP 握手"` (still well under the `< 2000ms` assertion on line 44).
 6. **`tests/stream-pressure.test.ts`**:
-   - Lines 9–50 (`600 × sleep(1)` consumes ~9s on Windows' 15.625ms timer tick): raise the per-test timeout on `win32` (e.g. `30000ms`, keeping `15000ms` on POSIX) so parallel test execution never flakes while keeping the exact same 600-frame backpressure test.
-   - Lines 134–156 (`Date.now() - start < 2000`): with Windows `graceMs = 300ms`, forced close completes well under 2000ms.
+   - Lines 9–50 (`600 × sleep(1)` consumes ~9s on Windows' 15.625ms timer tick): raise the per-test timeout on `win32` to `30000ms` (keeping `15000ms` on POSIX) so parallel test execution never flakes while keeping the exact same 600-frame backpressure test.
+   - Lines 134–156 (`Date.now() - start < 2000`): with Windows `graceMs = 300ms` and Phase 2's 200ms pipe-drain settle, forced close completes in ~400–600ms with zero PowerShell spawns.
 7. **`tests/session-cwd.test.ts`**:
    - Use `"junction"` type for `symlinkSync` on `win32` (works without Admin or Developer Mode), with a graceful `EPERM` guard if a locked-down environment still forbids junctions.
    - Replace NTFS-illegal `?` in **both** real-directory fixture loops (lines 25 and 100) on `win32` (`"a+b #%&"` on `win32`, keeping `"a+b #?%&"` on POSIX); `?` rejection in `file:` URLs remains tested cross-platform via `unchangedWithoutStat`.
    - Update lines 89–96, 120, and 138–183 (`EACCES`/`EPERM`/`EIO`/`ENOTDIR`, explicit `ENOENT`, and `lstat`/`stat` probe tests) to pass explicit `platform: "linux"` for `/fixture/...` assertions and add matching `platform: "win32"` assertions with `C:\fixture\...` so **both** POSIX and Windows rules are verified on every OS.
 8. **`package.json`**:
-   - Verify `pnpm test` (`node --import tsx --test tests/*.test.ts`) discovers and runs all test files on Windows PowerShell and cmd.exe (adjusting glob quoting only if required).
+   - Confirmed Node 22.23.4 natively expands `tests/*.test.ts` globs in `node --test` on Windows; verify full discovery of all test files on Windows PowerShell and cmd.exe.
 
 ### 5.2 New Unit & Integration Tests
 1. **`tests/platform.test.ts` (New)**:
    - `mergeEnv` & `getEnv`: Windows case-insensitive override & deduplication vs POSIX case-sensitivity.
-   - `prepareLaunch`: `.exe` direct spawn (`shell: false, detached: false, windowsHide: true`), path-qualified extensionless resolution (no `PATH` search), dotted basename (`agy.dev` → `agy.dev.cmd`), quoted `PATH` entries, directory-name skip, CWD-hijack prevention (full resolved path passed to `ComSpec`), `/v:off` DelayedExpansion disable, `escapeCmdArg` (spaces, quotes, `&`, `|`, `%PATH%`, `!OS!`, `^`), rejection of `[\r\n\0]` and `"` in batch path.
-   - `execLaunch`: pre-aborted `AbortSignal` (safe `AbortError`, no `cause`), timeout & `maxBuffer` byte limit enforcement (including noisy `stderr`), no secret leakage.
-   - Windows-only integration tests: spawn a temporary `.cmd` wrapper (in a path with spaces) via `createTransport` and `execLaunch`, verify special args (`C:\a b\c&d`, `100%PATH%ok`, `!OS!`, `a"b`, `x|y<z>`), stdout/stdin round-trip, `--version`, and process-tree cleanup on timeout/close.
+   - `prepareLaunch`: `.exe` direct spawn (`shell: false, detached: false, windowsHide: true`), `PATHEXT`-first resolution (npm-style extensionless `#!/bin/sh` + `.cmd` side-by-side picks `.cmd`; bare `PATH` search skips extensionless POSIX script in earlier dir; path-qualified fallback to custom extensionless binary), dotted basename (`agy.dev` → `agy.dev.cmd`), quoted `PATH` entries, directory-name skip, CWD-hijack prevention (full resolved path passed to `ComSpec`), `ComSpec` fallback to host `%SystemRoot%\System32\cmd.exe` under minimal `launch.env`, `/v:off` DelayedExpansion disable, `escapeCmdArg` (empty string, spaces, quotes, trailing backslashes, `&`, `|`, `%PATH%`, `!OS!`, `^`), rejection of `[\r\n\0]` and `"` in batch path.
+   - `execLaunch`: pre-aborted `AbortSignal` (safe `AbortError`, no `cause`), spawn `ENOENT` error handling without timer/listener leaks, timeout & `maxBuffer` byte limit enforcement (including split multi-byte UTF-8 and noisy `stderr`), `stderr`-only orphan cleanup on timeout, no secret leakage.
+   - Windows-only integration tests: spawn a temporary `.cmd` wrapper (in a path with spaces) via `createTransport` and `execLaunch`, verify special args (`C:\a b\c&d`, `100%PATH%ok`, `!OS!`, `a"b`, `x|y<z>`), scoped `launch.env` without `ComSpec`, stdout/stdin round-trip, `--version`, and process-tree cleanup on timeout/close.
 2. **`tests/process-group.test.ts` (Extended)**:
    - Deterministic DI unit tests for `stopWindowsTree`, `findWindowsDescendants`, and `parseWindowsCreationDate` (runs on all OSes):
-     - Clean exit during grace period with closed pipes → zero `taskkill` / zero `listProcesses` calls.
+     - Clean exit during grace period with pipes closing cleanly (including 1-tick pipe-EOF lag) → zero `taskkill` / zero `listProcesses` calls.
      - `rootExited() === true` at entry → never calls `taskkillTree(rootPid)` or `forceKillPid(rootPid)` even if `isAlive(rootPid)` is `true` (PID reuse!).
-     - Alive after grace → `taskkillTree` succeeds; if `hasOpenPipes()` remains `true` after root exit, falls through to Phase 3.
-     - `taskkillTree` returns `"not_found"` (exit race) → triggers Phase 3 orphan sweep.
+     - Alive after grace → `taskkillTree` succeeds and pipes drain inside 200ms → zero `listProcesses` calls; if `hasOpenPipes()` remains `true` after 200ms, falls through to Phase 3.
+     - `taskkillTree` returns `"not_found"` while `rootGone()` (exit race) → triggers Phase 3 orphan sweep; `"not_found"` while `!rootGone()` → routes to `forceKillPid` fallback.
      - `taskkillTree` returns `"denied"` → falls back to `forceKillPid`; if root dies, falls through to Phase 3; if root still alive, returns safe Chinese permission error.
+     - Phase 3 `taskkillPids`: chunk batching (`<= 100` PIDs), exit 128 (`"not_found"`) treated as non-fatal, synchronous `forceKillPid` sweep for any remaining live survivor (even when `remaining() === 0`), safe Chinese permission error when survivor returns `"denied"` while still `isAlive`.
      - `findWindowsDescendants`: PID-reuse lower bound (`createdAtMs >= spawnedAt - 2000`), reused-root & `rootExitedAt` upper bound, `selfPid` protection, cycle protection (PID 0), indirect grandchild retention after root exit.
-     - `parseWindowsCreationDate`: PS 5.1 `/Date(ms)/`, `/Date(ms+0800)/`, PS 7 ISO-8601, `null`/invalid skipped cleanly.
-     - `listProcesses` returns `undefined` (PowerShell blocked/timeout) → bounded fallback, returns safe diagnostic iff `hasOpenPipes()`, never hangs.
+     - `parseWindowsCreationDate`: PS 5.1 `/Date(ms)/`, `/Date(ms+0800)/`, ETS `{ value: "/Date(ms)/" }`, PS 7 ISO-8601, `null`/invalid skipped cleanly.
+     - `listProcesses` returns `undefined` (PowerShell blocked/timeout) or `remaining() <= 0` → bounded fallback, returns safe diagnostic iff `hasOpenPipes()`, never hangs.
      - Overall `budgetMs` enforcement across phases.
 3. **`tests/session-cwd.test.ts` (Extended)**:
-   - Windows drive paths (`C:\中文%20项目`, `C:/a%20b`), backslash traversal (`C:\tmp\%2e%2e\child`, `C:\tmp\a%5Cb\child`), `file:///C:/...` & `file://localhost/C:/...`, drive-less `/a%20b` left untouched on `win32`, Win32 device paths (`\\.\pipe\a%20b`, `\\?\C:\a%20b`) and percent-encoded SMB hosts (`\\host%20a\share\b`) left untouched without stat.
+   - Windows drive paths (`C:\中文%20项目`, `C:/a%20b`), backslash traversal (`C:\tmp\%2e%2e\child`, `C:\tmp\a%5Cb\child`), `file:///C:/...` & `file://localhost/C:/...`, drive-less `/a%20b` left untouched on `win32`, Win32 device/NT paths (`\\.\pipe\a%20b`, `\\?\C:\a%20b`, `\\??\C:\a%20b`) and percent-encoded SMB hosts (`\\host%20a\share\b`) left untouched without stat.
 4. **`tests/usage-hardening.test.ts` (Extended)**:
    - Windows `USERPROFILE` override, case-insensitive path deduplication (`C:\Users\A` vs `c:\users\a`), and cross-platform `p.join` + `p.resolve` correctness on both `win32` and `posix`.
 
@@ -345,7 +375,7 @@ Run on this Windows host against installed `agy.exe`:
 - `pnpm typecheck`
 - `pnpm test`
 - `pnpm test:live --confirm-live` (catalog, session open, prompt, close, resume/replay, live Stop/cancel, post-stop prompt, idle stop)
-- `node --import tsx scripts/live-session-cwd.ts --confirm-live` (using `realpath.native` on Windows; verifies non-ASCII + space Windows directory list/normalize/restore)
+- `node --import tsx scripts/live-session-cwd.ts --confirm-live` (updating `scripts/live-session-cwd.ts:67` to import `realpathSync` from `"node:fs"` and use `realpathSync.native(...)`, since `node:fs/promises` `realpath` has no `.native` property in Node 22; verifies non-ASCII + space Windows directory list/normalize/restore)
 
 ---
 
