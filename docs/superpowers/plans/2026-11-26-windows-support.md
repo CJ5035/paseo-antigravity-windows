@@ -1,0 +1,2043 @@
+# Windows Support Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add full Windows (`win32`) support to `better-paseo-antigravity` with complete functional and stability parity to macOS / Linux while keeping POSIX behavior 100% unchanged.
+
+**Architecture:** Isolate all Windows-specific behavior into two focused modules—`server/process-group.ts` (3-phase Windows process-tree reaper alongside untouched POSIX process-group cleanup) and `server/platform.ts` (case-insensitive env helpers, safe `.exe`/`.cmd`/`.bat` launch resolution and escaping, and `execLaunch`)—plus targeted cross-platform hardening in `server/transport.ts`, `server/session-cwd.ts`, `server/usage.ts`, `server/cli-version.ts`, and `server/provider.ts`. All other server modules (`watch.ts`, `activity.ts`, `load-boundary.ts`, `tool-calls.ts`, `tool-results.ts`, `vendor.ts`) remain untouched and platform-agnostic.
+
+**Tech Stack:** TypeScript 5.9 (strict, ES2022, ESM), Node.js 22 (`node:test`, `node:child_process`, `node:fs`, `node:path`, `node:url`), `tsx`, `@getpaseo/plugin@0.17.3`, Windows built-in `taskkill.exe` & read-only PowerShell `Get-CimInstance`.
+
+**Spec:** `docs/superpowers/specs/2026-11-25-windows-support-design.md`
+
+## Global Constraints
+
+- **Dependencies:** `@getpaseo/plugin` stays locked at `0.17.3` (`requirements.paseo: ">=0.17.3 <0.18.0"`). Zero new runtime npm packages, zero native C/C++/N-API addons, zero precompiled `.exe`/`.dll` binaries, zero PowerShell `Add-Type` / `csc.exe` compilation.
+- **Privileges & Security:** Must run as a standard non-admin Windows user without Developer Mode and under PowerShell Constrained Language Mode. Never leak prompt/thought/tool/path/raw stderr/authorization URLs or `signal.reason` in logs or errors.
+- **Behavior Redlines (`CLAUDE.md` & `TODO.md`):** Never auto-resend prompts, never terminate on silence, never bypass stdin write queue, never read private SQLite databases or call undocumented endpoints, never reduce `vendor.ts` mappings.
+- **POSIX Zero-Regression:** When `process.platform !== "win32"`, `stopGroup`, `execCommand` delegation, `detached: true`, `graceMs = 1000`, `path.posix`, and POSIX tests must retain identical behavior.
+- **Import & Style Conventions:** Follow existing codebase conventions (`server/*.ts` uses extensionless relative imports like `"./platform"`; `tests/*.test.ts` uses `.ts` relative imports like `"../server/platform.ts"`).
+- **Completion Gate (`CLAUDE.md`):** `pnpm typecheck`, full `pnpm test`, repeat runs of timing-critical tests, and `git diff --check` must all pass. Read `docs/acp-stall-recovery.md` before modifying `server/transport.ts`.
+
+## File Structure
+
+| File | Action | Responsibility |
+| :--- | :--- | :--- |
+| `server/process-group.ts` | Modify | Keep POSIX `stopGroup`; add Windows `parseWindowsCreationDate`, `findWindowsDescendants`, `stopWindowsTree`, extended `stopProcessGroup` |
+| `server/platform.ts` | Create | `mergeEnv`, `getEnv`, `escapeCmdArg`, `prepareLaunch` (`.exe` vs `.cmd`/`.bat`), `execLaunch` |
+| `server/transport.ts` | Modify | Remove `win32` hard throw; spawn via `prepareLaunch` + `mergeEnv`; pre-failed transport on `prepareLaunch` throw; wire `rootExited`/`rootExitedAt`/`isPipeOpen`; Windows paused-stdout `drainThenClose` deferral & `close()` 50ms pipe settle |
+| `server/session-cwd.ts` | Modify | Platform-aware separator splitting, `fileURLToPath(..., { windows })`, strict Windows drive/UNC guard |
+| `server/usage.ts` | Modify | `mergeEnv` in `discover`, `USERPROFILE` fallback, platform-aware `p.join`/`p.resolve`, lowercased Windows `accountKey`, `execLaunch` |
+| `server/cli-version.ts` | Modify | Route `--version` through `execLaunch` |
+| `server/provider.ts` | Modify | Route `installation.inspect` through `execLaunch`; `getEnv` for `SSH_*` |
+| `tests/process-group.test.ts` | Modify | Add comprehensive DI unit tests for `stopWindowsTree`, `findWindowsDescendants`, `parseWindowsCreationDate` |
+| `tests/platform.test.ts` | Create | Cross-platform unit tests for `mergeEnv`, `getEnv`, `prepareLaunch`, `escapeCmdArg`, `execLaunch` + Windows `.cmd` integration tests |
+| `tests/transport.test.ts` | Modify | `realpathSync.native(tmpdir())`; `detached: process.platform === "win32", windowsHide: true` + pre-close liveness check on descendant test |
+| `tests/transport-regression.test.ts` | Modify | Windows detached-grandchild EPIPE fixture on line 29 |
+| `tests/stream-pressure.test.ts` | Modify | Windows timer-tick timeout `30000` on line 9 |
+| `tests/session-cwd.test.ts` | Modify | NTFS `"junction"` + `?` guard on `win32`; explicit `platform` tests for both POSIX and Windows rules |
+| `tests/provider.test.ts` | Modify | `tmpdir()` instead of hardcoded `"/tmp"` |
+| `tests/lifecycle.test.ts` | Modify | `"signal-term"` expected diagnostic `"退出码 1"` on `win32` |
+| `tests/status-usage.test.ts` | Modify | Windows `statusTimeoutMs` adjustments (`2000` for `slow-init`, `500` for `init-hang`) |
+| `tests/usage-hardening.test.ts` | Modify | Add Windows `USERPROFILE` & case-insensitive `accountKey` tests |
+| `scripts/live-session-cwd.ts` | Modify | Use `realpathSync.native` from `"node:fs"` |
+| `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `VALIDATION.md` | Modify | Document Windows support, boundaries, and verification results |
+
+---
+
+### Task 1: Environment Setup & Windows 3-Phase Process-Tree Reaper (`server/process-group.ts`)
+
+**Files:**
+- Modify: `server/process-group.ts:1-60`
+- Test: `tests/process-group.test.ts:1-57`
+
+**Interfaces:**
+- Consumes: Node built-ins only (`node:child_process`, `node:fs`, `node:path`, `node:timers/promises`).
+- Produces (exported from `server/process-group.ts`):
+  - Existing unchanged exports: `GroupOps`, `stopGroup(ops: GroupOps, graceMs?: number): Promise<string | undefined>`
+  - New exports:
+    ```ts
+    export interface WindowsProcessInfo {
+      pid: number;
+      parentPid: number;
+      createdAtMs: number;
+    }
+    export interface WindowsTreeOps {
+      isAlive(pid: number): boolean;
+      rootExited(): boolean;
+      rootExitedAt(): number | undefined;
+      taskkillTree(pid: number, timeoutMs: number): Promise<"ok" | "not_found" | "denied">;
+      taskkillPids(pids: readonly number[], timeoutMs: number): Promise<"ok" | "not_found" | "denied">;
+      forceKillPid(pid: number): "ok" | "gone" | "denied";
+      listProcesses(timeoutMs: number): Promise<readonly WindowsProcessInfo[] | undefined>;
+      hasOpenPipes(): boolean;
+      sleep(ms: number): Promise<void>;
+      now(): number;
+      rootPid: number;
+      selfPid: number;
+      spawnedAt: number;
+    }
+    export interface StopProcessGroupOptions {
+      spawnedAt?: number;
+      rootExited?: () => boolean;
+      rootExitedAt?: () => number | undefined;
+      hasOpenPipes?: () => boolean;
+      budgetMs?: number;
+    }
+    export function parseWindowsCreationDate(value: unknown): number | undefined;
+    export function findWindowsDescendants(
+      processes: readonly WindowsProcessInfo[],
+      rootPid: number,
+      spawnedAt: number,
+      selfPid: number,
+      options?: { rootExited?: boolean; rootExitedAt?: number; rootReused?: boolean; skewMs?: number },
+    ): number[];
+    export async function stopWindowsTree(
+      ops: WindowsTreeOps,
+      graceMs?: number,
+      budgetMs?: number,
+    ): Promise<string | undefined>;
+    export function stopProcessGroup(
+      pid: number | undefined,
+      graceMs?: number,
+      options?: StopProcessGroupOptions,
+    ): Promise<string | undefined>;
+    ```
+
+- [ ] **Step 1: Install dependencies if `node_modules` is absent**
+
+Run: `pnpm install`
+Expected: Installs locked dependencies from `pnpm-lock.yaml` without modifying `package.json` or `pnpm-lock.yaml`.
+
+- [ ] **Step 2: Write failing unit tests in `tests/process-group.test.ts`**
+
+Append the following DI unit tests to `tests/process-group.test.ts` (keeping lines 1–57 completely untouched):
+
+```ts
+import {
+  stopGroup,
+  stopWindowsTree,
+  findWindowsDescendants,
+  parseWindowsCreationDate,
+  type WindowsProcessInfo,
+  type WindowsTreeOps,
+} from "../server/process-group.ts";
+
+function makeWinOps(overrides: Partial<WindowsTreeOps> = {}) {
+  let now = 10_000;
+  const calls: string[] = [];
+  const ops: WindowsTreeOps = {
+    isAlive: () => false,
+    rootExited: () => false,
+    rootExitedAt: () => undefined,
+    taskkillTree: async (pid) => {
+      calls.push(`taskkillTree:${pid}`);
+      return "ok";
+    },
+    taskkillPids: async (pids) => {
+      calls.push(`taskkillPids:${pids.join(",")}`);
+      return "ok";
+    },
+    forceKillPid: (pid) => {
+      calls.push(`forceKillPid:${pid}`);
+      return "gone";
+    },
+    listProcesses: async () => {
+      calls.push("listProcesses");
+      return [];
+    },
+    hasOpenPipes: () => false,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    now: () => now,
+    rootPid: 5000,
+    selfPid: 100,
+    spawnedAt: 9_000,
+    ...overrides,
+  };
+  return { ops, calls, getNow: () => now, advance: (ms: number) => { now += ms; } };
+}
+
+test("parseWindowsCreationDate handles PS 5.1 /Date/, ETS object, ISO, and invalid inputs", () => {
+  assert.equal(parseWindowsCreationDate("/Date(1795058167885)/"), 1795058167885);
+  assert.equal(parseWindowsCreationDate("/Date(1795058167885+0800)/"), 1795058167885);
+  assert.equal(parseWindowsCreationDate("/Date(1795058167885-0700)/"), 1795058167885);
+  assert.equal(parseWindowsCreationDate({ value: "/Date(1795058167885)/" }), 1795058167885);
+  assert.equal(parseWindowsCreationDate("2026-11-25T10:00:00.000Z"), Date.parse("2026-11-25T10:00:00.000Z"));
+  assert.equal(parseWindowsCreationDate(null), undefined);
+  assert.equal(parseWindowsCreationDate(undefined), undefined);
+  assert.equal(parseWindowsCreationDate("not-a-date"), undefined);
+});
+
+test("findWindowsDescendants filters PID reuse, pre-existing orphans, cycles, selfPid, and zombies correctly", () => {
+  const rows: WindowsProcessInfo[] = [
+    { pid: 0, parentPid: 0, createdAtMs: 1000 }, // cycle
+    { pid: 100, parentPid: 5000, createdAtMs: 10_100 }, // selfPid must never be included
+    { pid: 5000, parentPid: 100, createdAtMs: 10_000 }, // zombie EPROCESS of our own root
+    { pid: 6001, parentPid: 5000, createdAtMs: 10_050 }, // legit child
+    { pid: 6002, parentPid: 6001, createdAtMs: 20_000 }, // legit grandchild spawned after root exited
+    { pid: 6003, parentPid: 5000, createdAtMs: 7_000 }, // older than spawnedAt - 2000
+    { pid: 6004, parentPid: 5000, createdAtMs: 15_500 }, // after rootExitedAt + 2000
+    { pid: 6005, parentPid: 6001, createdAtMs: 10_050 }, // legit
+  ];
+  // Zombie EPROCESS (rootReused: false) must NOT drop legit children
+  assert.deepEqual(
+    findWindowsDescendants(rows, 5000, 10_000, 100, {
+      rootExited: true,
+      rootExitedAt: 12_000,
+      rootReused: false,
+    }),
+    [6001, 6002, 6005],
+  );
+
+  // Per-hop monotonic check: child C reuses PID 8000 at t=7_200_000; unrelated orphan D
+  // had parentPid=8000 at t=1_800_050 (well after spawnedAt=10_000, but before C!)
+  const longSessionRows: WindowsProcessInfo[] = [
+    { pid: 8000, parentPid: 5000, createdAtMs: 7_200_000 },
+    { pid: 9000, parentPid: 8000, createdAtMs: 1_800_050 }, // pre-existing unrelated orphan
+    { pid: 9001, parentPid: 8000, createdAtMs: 7_200_010 }, // legit grandchild of C
+  ];
+  assert.deepEqual(
+    findWindowsDescendants(longSessionRows, 5000, 10_000, 100, {
+      rootExited: true,
+      rootExitedAt: 7_201_000,
+      rootReused: false,
+    }),
+    [8000, 9001],
+  );
+
+  // True PID reuse (rootReused: true) drops direct children spawned at/after reused root
+  const reusedRows: WindowsProcessInfo[] = [
+    { pid: 5000, parentPid: 4, createdAtMs: 12_500 }, // recycled root
+    { pid: 7001, parentPid: 5000, createdAtMs: 10_100 }, // legit child before exit
+    { pid: 7002, parentPid: 5000, createdAtMs: 12_510 }, // child of recycled root
+  ];
+  assert.deepEqual(
+    findWindowsDescendants(reusedRows, 5000, 10_000, 100, {
+      rootExited: true,
+      rootExitedAt: 12_000,
+      rootReused: true,
+    }),
+    [7001],
+  );
+
+  // Short-lived recycled root (started & exited during CIM: rootReused=false, createdAtMs > rootExitedAt + 100)
+  assert.deepEqual(
+    findWindowsDescendants(reusedRows, 5000, 10_000, 100, {
+      rootExited: true,
+      rootExitedAt: 12_000,
+      rootReused: false,
+    }),
+    [7001],
+  );
+});
+
+test("stopWindowsTree clean exit during grace with pipe-EOF lag runs zero external commands", async () => {
+  let polls = 0;
+  let pipeChecks = 0;
+  const { ops, calls } = makeWinOps({
+    isAlive: () => ++polls < 3,
+    hasOpenPipes: () => ++pipeChecks < 4, // pipe ends 1 tick after exit
+  });
+  assert.equal(await stopWindowsTree(ops, 300), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("stopWindowsTree rootExited at entry never kills recycled PID and settles pipe within 50ms", async () => {
+  let pipeChecks = 0;
+  const { ops, calls } = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: () => true, // PID already recycled!
+    hasOpenPipes: () => ++pipeChecks < 2, // settles within 50ms
+  });
+  assert.equal(await stopWindowsTree(ops, 300), undefined);
+  assert.deepEqual(calls, []);
+});
+
+test("stopWindowsTree taskkill succeeds and pipes drain within 200ms with zero CIM calls", async () => {
+  let alive = true;
+  let open = true;
+  let drainChecks = 0;
+  const h = makeWinOps({
+    isAlive: () => alive,
+    hasOpenPipes: () => open,
+    taskkillTree: async (pid) => {
+      h.calls.push(`taskkillTree:${pid}`);
+      alive = false;
+      return "ok";
+    },
+    sleep: async (ms) => {
+      h.advance(ms);
+      if (!alive && ++drainChecks >= 2) open = false;
+    },
+  });
+  assert.equal(await stopWindowsTree(h.ops, 60), undefined);
+  assert.deepEqual(h.calls, ["taskkillTree:5000"]);
+});
+
+test("stopWindowsTree taskkill denied re-checks rootGone before forceKillPid and polls async TerminateProcess", async () => {
+  // Case A: root exited during async taskkill -> skip forceKillPid!
+  let exited = false;
+  const a = makeWinOps({
+    rootExited: () => exited,
+    isAlive: () => true, // recycled PID!
+    taskkillTree: async () => {
+      exited = true;
+      return "denied";
+    },
+  });
+  assert.equal(await stopWindowsTree(a.ops, 40), undefined);
+  assert.ok(!a.calls.some((c) => c.startsWith("forceKillPid")));
+  assert.deepEqual(a.calls, ["listProcesses"]);
+
+  // Case B: root still alive -> forceKillPid returns "ok", clears after 2 polls -> enters Phase 3
+  let alivePolls = 0;
+  let killed = false;
+  const b = makeWinOps({
+    isAlive: () => (!killed ? true : ++alivePolls < 2),
+    taskkillTree: async () => "denied",
+    forceKillPid: (pid) => {
+      b.calls.push(`forceKillPid:${pid}`);
+      killed = true;
+      return "ok";
+    },
+  });
+  assert.equal(await stopWindowsTree(b.ops, 40), undefined);
+  assert.deepEqual(b.calls, ["forceKillPid:5000", "listProcesses"]);
+
+  // Case C: persistent denied while still alive -> safe Chinese error
+  const c = makeWinOps({
+    isAlive: () => true,
+    taskkillTree: async () => "denied",
+    forceKillPid: () => "denied",
+  });
+  assert.match((await stopWindowsTree(c.ops, 40)) ?? "", /无法确认/);
+});
+
+test("stopWindowsTree Phase 3 handles mid-query PID reuse when rootExited lags, batching, survivors, and multi-hop open pipes", async () => {
+  // Mid-query PID reuse when Phase 3 entered via !isAlive(rootPid) while rootExited() is still false
+  let rootAlive = false;
+  const killedPids: number[] = [];
+  const reuse = makeWinOps({
+    rootExited: () => false,
+    isAlive: (pid) => (pid === 5000 ? rootAlive : false),
+    hasOpenPipes: () => true,
+    listProcesses: async () => {
+      reuse.calls.push("listProcesses");
+      rootAlive = true; // recycled mid-query!
+      reuse.advance(500);
+      return [
+        { pid: 5000, parentPid: 4, createdAtMs: 10_200 },
+        { pid: 7001, parentPid: 5000, createdAtMs: 9_500 }, // legit
+        { pid: 7002, parentPid: 5000, createdAtMs: 10_210 }, // child of recycled root
+      ];
+    },
+    taskkillPids: async (pids) => {
+      killedPids.push(...pids);
+      return "ok";
+    },
+  });
+  // Pipe stays open -> returns safe diagnostic, AND never kills 7002
+  const diag = await stopWindowsTree(reuse.ops, 40);
+  assert.deepEqual(killedPids, [7001]);
+  assert.ok(diag);
+
+  // Batching >100 descendants + exit 128 non-fatal + post-kill pipe-open diagnostic
+  const many = Array.from({ length: 105 }, (_, i) => ({
+    pid: 20_000 + i,
+    parentPid: 5000,
+    createdAtMs: 9_500,
+  }));
+  const batches: number[] = [];
+  let pipesOpen = true;
+  const batchCase = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: () => false,
+    hasOpenPipes: () => pipesOpen,
+    listProcesses: async () => many,
+    taskkillPids: async (pids) => {
+      batches.push(pids.length);
+      pipesOpen = false;
+      return "not_found";
+    },
+  });
+  assert.equal(await stopWindowsTree(batchCase.ops, 0), undefined);
+  assert.deepEqual(batches, [100, 5]);
+
+  // Empty descendants while hasOpenPipes() remains true -> returns safe diagnostic
+  const orphan = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: () => false,
+    hasOpenPipes: () => true,
+    listProcesses: async () => [],
+  });
+  assert.ok(await stopWindowsTree(orphan.ops, 0));
+});
+```
+
+- [ ] **Step 3: Run test to verify it fails**
+
+Run: `node --import tsx --test tests/process-group.test.ts`
+Expected: FAIL because `stopWindowsTree`, `findWindowsDescendants`, and `parseWindowsCreationDate` are not exported from `server/process-group.ts`.
+
+- [ ] **Step 4: Implement Windows 3-phase process-tree reaper in `server/process-group.ts`**
+
+Update `server/process-group.ts` while keeping `GroupOps` and `stopGroup` completely unchanged:
+
+```ts
+import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
+import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+
+export interface GroupOps {
+  signal(signal: NodeJS.Signals | 0): void;
+  sleep(ms: number): Promise<void>;
+  now(): number;
+}
+
+export interface WindowsProcessInfo {
+  pid: number;
+  parentPid: number;
+  createdAtMs: number;
+}
+
+export interface WindowsTreeOps {
+  isAlive(pid: number): boolean;
+  rootExited(): boolean;
+  rootExitedAt(): number | undefined;
+  taskkillTree(pid: number, timeoutMs: number): Promise<"ok" | "not_found" | "denied">;
+  taskkillPids(pids: readonly number[], timeoutMs: number): Promise<"ok" | "not_found" | "denied">;
+  forceKillPid(pid: number): "ok" | "gone" | "denied";
+  listProcesses(timeoutMs: number): Promise<readonly WindowsProcessInfo[] | undefined>;
+  hasOpenPipes(): boolean;
+  sleep(ms: number): Promise<void>;
+  now(): number;
+  rootPid: number;
+  selfPid: number;
+  spawnedAt: number;
+}
+
+export interface StopProcessGroupOptions {
+  spawnedAt?: number;
+  rootExited?: () => boolean;
+  rootExitedAt?: () => number | undefined;
+  hasOpenPipes?: () => boolean;
+  budgetMs?: number;
+}
+
+const PERMISSION_ERROR =
+  "无法确认 Antigravity 进程组已回收（系统拒绝信号）。请检查本机进程权限。";
+const UNVERIFIED_CLEANUP_ERROR =
+  "无法确认 Antigravity 进程树已完全回收，请检查本机残留进程。";
+const CIM_MAX_BUFFER = 4 * 1024 * 1024;
+const TASKKILL_BATCH_SIZE = 100;
+
+/** ESRCH is terminal: never signal that numeric group again after it has disappeared. */
+export async function stopGroup(
+  ops: GroupOps,
+  graceMs = 1000,
+): Promise<string | undefined> {
+  let gone = false;
+  const attempt = async (
+    signal: NodeJS.Signals | 0,
+  ): Promise<"ok" | "gone" | "denied"> => {
+    if (gone) return "gone";
+    for (let retry = 0; retry < 3; retry++) {
+      try {
+        ops.signal(signal);
+        return "ok";
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ESRCH") {
+          gone = true;
+          return "gone";
+        }
+        if (code !== "EPERM") return "denied";
+        // macOS can return EPERM until SIGCHLD has reaped an exited leader.
+        if (retry < 2) await ops.sleep(25);
+      }
+    }
+    return "denied";
+  };
+  if ((await attempt("SIGTERM")) === "gone") return;
+  const until = ops.now() + Math.max(0, graceMs);
+  while (ops.now() < until) {
+    const state = await attempt(0);
+    if (state === "gone") return;
+    if (state === "denied") break;
+    await ops.sleep(20);
+  }
+  // A failed graceful signal must not skip the force-stop attempt.
+  if ((await attempt("SIGKILL")) === "denied") return PERMISSION_ERROR;
+}
+
+export function parseWindowsCreationDate(value: unknown): number | undefined {
+  if (value && typeof value === "object" && "value" in value)
+    return parseWindowsCreationDate((value as { value?: unknown }).value);
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const psDate = /^\/Date\((-?\d+)(?:[+-]\d{4})?\)\/$/.exec(value.trim());
+  if (psDate) {
+    const ms = Number(psDate[1]);
+    return Number.isFinite(ms) ? ms : undefined;
+  }
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+export function findWindowsDescendants(
+  processes: readonly WindowsProcessInfo[],
+  rootPid: number,
+  spawnedAt: number,
+  selfPid: number,
+  options: {
+    rootExited?: boolean;
+    rootExitedAt?: number;
+    rootReused?: boolean;
+    skewMs?: number;
+  } = {},
+): number[] {
+  const skewMs = options.skewMs ?? 2000;
+  let reusedAt: number | undefined;
+  if (options.rootExited) {
+    const rootRow = processes.find((p) => p.pid === rootPid);
+    if (rootRow) {
+      const reusedByLive =
+        options.rootReused === true &&
+        (options.rootExitedAt === undefined ||
+          rootRow.createdAtMs >= options.rootExitedAt - 100);
+      const reusedByTimestamp =
+        options.rootExitedAt !== undefined &&
+        rootRow.createdAtMs > options.rootExitedAt + 100;
+      if (reusedByLive || reusedByTimestamp) reusedAt = rootRow.createdAtMs;
+    }
+  }
+  const byParent = new Map<number, WindowsProcessInfo[]>();
+  for (const row of processes) {
+    let list = byParent.get(row.parentPid);
+    if (!list) byParent.set(row.parentPid, (list = []));
+    list.push(row);
+  }
+  const visited = new Set<number>([rootPid, selfPid]);
+  const queue: Array<{ pid: number; createdAtMs: number; isRoot: boolean }> = [
+    { pid: rootPid, createdAtMs: spawnedAt, isRoot: true },
+  ];
+  const descendants: number[] = [];
+  for (let i = 0; i < queue.length; i++) {
+    const current = queue[i]!;
+    const minCreated = Math.max(spawnedAt, current.createdAtMs) - skewMs;
+    for (const child of byParent.get(current.pid) ?? []) {
+      if (visited.has(child.pid)) continue;
+      if (child.createdAtMs < minCreated) continue;
+      if (current.isRoot) {
+        if (reusedAt !== undefined && child.createdAtMs >= reusedAt) continue;
+        if (
+          options.rootExitedAt !== undefined &&
+          child.createdAtMs > options.rootExitedAt + skewMs
+        )
+          continue;
+      }
+      visited.add(child.pid);
+      descendants.push(child.pid);
+      queue.push({ pid: child.pid, createdAtMs: child.createdAtMs, isRoot: false });
+    }
+  }
+  return descendants;
+}
+
+export async function stopWindowsTree(
+  ops: WindowsTreeOps,
+  graceMs = 300,
+  budgetMs = 6000,
+): Promise<string | undefined> {
+  const safeGrace = Math.max(0, graceMs);
+  const deadline = ops.now() + Math.max(safeGrace, budgetMs);
+  const remaining = () => Math.max(0, deadline - ops.now());
+  const rootGone = () => ops.rootExited() || !ops.isAlive(ops.rootPid);
+  const pollUntil = async (pred: () => boolean, maxMs: number): Promise<boolean> => {
+    if (pred()) return true;
+    const until = ops.now() + Math.max(0, Math.min(maxMs, remaining()));
+    while (ops.now() < until) {
+      await ops.sleep(20);
+      if (pred()) return true;
+    }
+    return pred();
+  };
+
+  let exitRace = false;
+  let usedForceKillPid = false;
+
+  if (rootGone()) {
+    if (ops.hasOpenPipes()) await pollUntil(() => !ops.hasOpenPipes(), 50);
+  } else {
+    // Phase 1: stdin EOF grace period (zero external process spawns on clean exit).
+    await pollUntil(() => rootGone() && !ops.hasOpenPipes(), safeGrace);
+    if (rootGone()) {
+      if (!ops.hasOpenPipes()) return;
+      if (await pollUntil(() => !ops.hasOpenPipes(), 50)) return;
+    } else {
+      // Phase 2: taskkill /T /F with fallback to synchronous forceKillPid.
+      const res =
+        remaining() > 0
+          ? await ops.taskkillTree(ops.rootPid, Math.min(2500, remaining()))
+          : "denied";
+      let needFallback = false;
+      if (res === "ok") {
+        if (await pollUntil(() => rootGone() && !ops.hasOpenPipes(), 200)) return;
+        if (!rootGone()) needFallback = true;
+      } else if (res === "not_found" && rootGone()) {
+        exitRace = true;
+      } else {
+        needFallback = true;
+      }
+      if (needFallback) {
+        if (rootGone()) {
+          exitRace = true;
+        } else {
+          const killRes = ops.forceKillPid(ops.rootPid);
+          usedForceKillPid = true;
+          if (killRes === "gone") {
+            await pollUntil(() => !ops.hasOpenPipes(), 50);
+          } else if (killRes === "ok") {
+            if (!(await pollUntil(rootGone, 200))) return UNVERIFIED_CLEANUP_ERROR;
+            await pollUntil(() => !ops.hasOpenPipes(), 50);
+          } else {
+            if (!rootGone()) return PERMISSION_ERROR;
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 3: Orphan descendant sweep (invariant: rootGone() === true here).
+  if (!ops.hasOpenPipes() && !exitRace && !usedForceKillPid) return;
+  if (remaining() <= 0)
+    return ops.hasOpenPipes() ? UNVERIFIED_CLEANUP_ERROR : undefined;
+
+  const deadObservedAt = ops.now();
+  const reusedBefore = ops.isAlive(ops.rootPid);
+  const rows = await ops.listProcesses(Math.min(4500, remaining()));
+  if (!rows) return ops.hasOpenPipes() ? UNVERIFIED_CLEANUP_ERROR : undefined;
+
+  const observedExitAt = ops.rootExitedAt();
+  const effectiveExitedAt =
+    observedExitAt !== undefined
+      ? Math.min(observedExitAt, deadObservedAt)
+      : deadObservedAt;
+  const rootReused = reusedBefore || ops.isAlive(ops.rootPid);
+  const descendants = findWindowsDescendants(
+    rows,
+    ops.rootPid,
+    ops.spawnedAt,
+    ops.selfPid,
+    { rootExited: true, rootExitedAt: effectiveExitedAt, rootReused },
+  );
+  if (descendants.length === 0)
+    return ops.hasOpenPipes() ? UNVERIFIED_CLEANUP_ERROR : undefined;
+
+  for (let i = 0; i < descendants.length && remaining() > 0; i += TASKKILL_BATCH_SIZE) {
+    const chunk = descendants.slice(i, i + TASKKILL_BATCH_SIZE);
+    await ops.taskkillPids(chunk, Math.min(2000, remaining()));
+  }
+  for (const pid of descendants) {
+    if (!ops.isAlive(pid)) continue;
+    if (ops.forceKillPid(pid) === "denied" && ops.isAlive(pid))
+      return PERMISSION_ERROR;
+  }
+  await pollUntil(
+    () => descendants.every((pid) => !ops.isAlive(pid)) && !ops.hasOpenPipes(),
+    200,
+  );
+  if (ops.hasOpenPipes() || descendants.some((pid) => ops.isAlive(pid)))
+    return UNVERIFIED_CLEANUP_ERROR;
+}
+
+function resolveSystemBinary(subPath: string, fallback: string): string {
+  const root = process.env.SystemRoot || process.env.WINDIR;
+  if (root) {
+    const full = path.win32.join(root, subPath);
+    try {
+      if (statSync(full).isFile()) return full;
+    } catch {
+      /* fall through to bare binary name */
+    }
+  }
+  return fallback;
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+function forceKillSinglePid(pid: number): "ok" | "gone" | "denied" {
+  try {
+    process.kill(pid, "SIGKILL");
+    return "ok";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ESRCH" ? "gone" : "denied";
+  }
+}
+
+function runTaskkill(
+  pids: readonly number[],
+  timeoutMs: number,
+): Promise<"ok" | "not_found" | "denied"> {
+  if (pids.length === 0 || timeoutMs <= 0) return Promise.resolve("denied");
+  const exe = resolveSystemBinary("System32\\taskkill.exe", "taskkill.exe");
+  const args = ["/T", "/F", ...pids.flatMap((p) => ["/PID", String(p)])];
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (res: "ok" | "not_found" | "denied") => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const child = spawn(exe, args, {
+      env: process.env,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      finish("denied");
+    }, timeoutMs);
+    timer.unref();
+    child.once("error", () => finish("denied"));
+    child.once("exit", (code) => {
+      if (code === 0) finish("ok");
+      else if (code === 128) finish("not_found");
+      else finish("denied");
+    });
+  });
+}
+
+function listWindowsProcesses(
+  timeoutMs: number,
+): Promise<readonly WindowsProcessInfo[] | undefined> {
+  if (timeoutMs <= 0) return Promise.resolve(undefined);
+  const ps = resolveSystemBinary(
+    "System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    "powershell.exe",
+  );
+  const script =
+    "$ErrorActionPreference='Stop'; ConvertTo-Json -Compress -InputObject @(Get-CimInstance -ClassName Win32_Process -Property ProcessId,ParentProcessId,CreationDate | Select-Object ProcessId,ParentProcessId,CreationDate)";
+  return new Promise((resolve) => {
+    let settled = false;
+    let totalBytes = 0;
+    const chunks: Buffer[] = [];
+    const finish = (rows: readonly WindowsProcessInfo[] | undefined) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(rows);
+    };
+    const child = spawn(
+      ps,
+      ["-NoProfile", "-NonInteractive", "-Command", script],
+      {
+        env: process.env,
+        stdio: ["ignore", "pipe", "ignore"],
+        windowsHide: true,
+      },
+    );
+    const abort = () => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        /* ignore */
+      }
+      child.stdout.destroy();
+      finish(undefined);
+    };
+    const timer = setTimeout(abort, timeoutMs);
+    timer.unref();
+    child.once("error", () => finish(undefined));
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > CIM_MAX_BUFFER) {
+        abort();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    child.once("close", (code) => {
+      if (settled || code !== 0) {
+        finish(undefined);
+        return;
+      }
+      try {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) {
+          finish(undefined);
+          return;
+        }
+        const parsed: unknown = JSON.parse(raw);
+        const list = Array.isArray(parsed) ? parsed : [parsed];
+        const rows: WindowsProcessInfo[] = [];
+        for (const item of list) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const pid = Number(rec.ProcessId);
+          const parentPid = Number(rec.ParentProcessId);
+          const createdAtMs = parseWindowsCreationDate(rec.CreationDate);
+          if (
+            Number.isInteger(pid) &&
+            pid >= 0 &&
+            Number.isInteger(parentPid) &&
+            parentPid >= 0 &&
+            createdAtMs !== undefined
+          ) {
+            rows.push({ pid, parentPid, createdAtMs });
+          }
+        }
+        finish(rows);
+      } catch {
+        finish(undefined);
+      }
+    });
+  });
+}
+
+export function stopProcessGroup(
+  pid: number | undefined,
+  graceMs?: number,
+  options: StopProcessGroupOptions = {},
+): Promise<string | undefined> {
+  if (pid === undefined) return Promise.resolve(undefined);
+  if (process.platform === "win32") {
+    return stopWindowsTree(
+      {
+        isAlive: isPidAlive,
+        rootExited: options.rootExited ?? (() => false),
+        rootExitedAt: options.rootExitedAt ?? (() => undefined),
+        taskkillTree: (targetPid, timeoutMs) => runTaskkill([targetPid], timeoutMs),
+        taskkillPids: runTaskkill,
+        forceKillPid: forceKillSinglePid,
+        listProcesses: listWindowsProcesses,
+        hasOpenPipes: options.hasOpenPipes ?? (() => false),
+        sleep,
+        now: Date.now,
+        rootPid: pid,
+        selfPid: process.pid,
+        spawnedAt: options.spawnedAt ?? Date.now(),
+      },
+      graceMs ?? 300,
+      options.budgetMs ?? 6000,
+    );
+  }
+  return stopGroup(
+    {
+      signal: (s) => {
+        process.kill(-pid, s);
+      },
+      sleep,
+      now: Date.now,
+    },
+    graceMs ?? 1000,
+  );
+}
+```
+
+- [ ] **Step 5: Run tests & typecheck to verify Task 1 passes**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/process-group.test.ts }`
+Expected: `tsc --noEmit` exits 0; all tests in `tests/process-group.test.ts` PASS.
+
+- [ ] **Step 6: Commit**
+
+```powershell
+git add server/process-group.ts tests/process-group.test.ts
+git commit -m "feat(win32): add 3-phase Windows process-tree reaper in process-group"
+```
+
+---
+
+### Task 2: Platform Launch, Env Helpers & `execLaunch` (`server/platform.ts`)
+
+**Files:**
+- Create: `server/platform.ts`
+- Create: `tests/platform.test.ts`
+
+**Interfaces:**
+- Consumes: `stopProcessGroup` from `./process-group`; `execCommand` from `@getpaseo/plugin/server`.
+- Produces (exported from `server/platform.ts`):
+  ```ts
+  export function getEnv(
+    env: Readonly<Record<string, string | undefined>>,
+    name: string,
+    platform?: NodeJS.Platform,
+  ): string | undefined;
+  export function mergeEnv(
+    base: Readonly<Record<string, string>>,
+    override: Readonly<Record<string, string>>,
+    platform?: NodeJS.Platform,
+  ): Record<string, string>;
+  export function escapeCmdArg(arg: string): string;
+  export interface PreparedLaunch {
+    command: string;
+    args: string[];
+    spawnOptions: {
+      shell: false;
+      detached: boolean;
+      windowsHide?: boolean;
+      windowsVerbatimArguments?: boolean;
+    };
+  }
+  export interface PrepareLaunchOptions {
+    cwd?: string;
+    platform?: NodeJS.Platform;
+    isFile?: (filePath: string) => boolean;
+    hostEnv?: Readonly<Record<string, string | undefined>>;
+  }
+  export function prepareLaunch(
+    command: string,
+    args: readonly string[],
+    env: Readonly<Record<string, string>>,
+    options?: PrepareLaunchOptions,
+  ): PreparedLaunch;
+  export interface ExecLaunchOptions {
+    env: Readonly<Record<string, string>>;
+    cwd?: string;
+    timeout?: number;
+    maxBuffer?: number;
+    signal?: AbortSignal;
+  }
+  export function execLaunch(
+    command: string,
+    args: readonly string[],
+    options: ExecLaunchOptions,
+  ): Promise<{ stdout: string }>;
+  ```
+
+- [ ] **Step 1: Write failing tests in `tests/platform.test.ts`**
+
+Create `tests/platform.test.ts`:
+
+```ts
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  getEnv,
+  mergeEnv,
+  escapeCmdArg,
+  prepareLaunch,
+  execLaunch,
+} from "../server/platform.ts";
+
+test("mergeEnv and getEnv are case-insensitive on win32 and case-sensitive on posix", () => {
+  assert.deepEqual(
+    mergeEnv({ Path: "A", UserProfile: "C:\\a", FOO: "1" }, { PATH: "B", userprofile: "C:\\b" }, "win32"),
+    { FOO: "1", PATH: "B", userprofile: "C:\\b" },
+  );
+  assert.deepEqual(
+    mergeEnv({ Path: "A", PATH: "A2" }, {}, "win32"),
+    { PATH: "A2" },
+  );
+  assert.deepEqual(
+    mergeEnv({ Path: "A" }, { PATH: "B" }, "linux"),
+    { Path: "A", PATH: "B" },
+  );
+  assert.equal(getEnv({ UserProfile: "C:\\a" }, "USERPROFILE", "win32"), "C:\\a");
+  assert.equal(getEnv({ UserProfile: "C:\\a" }, "USERPROFILE", "linux"), undefined);
+});
+
+test("prepareLaunch posix returns direct detached spawn", () => {
+  const res = prepareLaunch("agy", ["acp", "--disable-telemetry"], {}, { platform: "linux" });
+  assert.deepEqual(res, {
+    command: "agy",
+    args: ["acp", "--disable-telemetry"],
+    spawnOptions: { shell: false, detached: true },
+  });
+});
+
+test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable exts/relative PATH, and prevents CWD hijack", () => {
+  const files = new Set([
+    "C:\\npm\\agy", // extensionless #!/bin/sh shim
+    "C:\\npm\\agy.cmd",
+    "C:\\npm\\agy.ps1",
+    "C:\\npm\\agy.js",
+    "C:\\bin\\tool.exe",
+    "C:\\bin\\agy.dev.cmd",
+    "C:\\custom\\agy.bin",
+    "C:\\Program Files\\My Tools\\wrap.cmd",
+    "C:\\alt\\my.cmd",
+  ]);
+  const isFile = (p: string) => files.has(p);
+  const hostEnv = { SystemRoot: "C:\\Windows" };
+
+  // Side-by-side #!/bin/sh + .cmd + .ps1/.js -> picks .cmd (filtered PATHEXT)
+  const shim = prepareLaunch(
+    "agy",
+    ["acp", "C:\\a b\\c&d"],
+    { Path: ".;.\\bin;\\bin;C:bin;C:\\npm", PATHEXT: ".PS1;.JS;.EXE;.CMD" },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.equal(shim.command, "C:\\Windows\\System32\\cmd.exe");
+  assert.equal(shim.args[0], "/d");
+  assert.equal(shim.args[1], "/v:off");
+  assert.equal(shim.args[2], "/s");
+  assert.equal(shim.args[3], "/c");
+  assert.ok(shim.args[4]!.includes('"C:\\npm\\agy.cmd"'));
+  assert.equal(shim.spawnOptions.windowsHide, true);
+  assert.equal(shim.spawnOptions.windowsVerbatimArguments, true);
+  assert.equal(shim.spawnOptions.detached, false);
+
+  // Direct .exe skips cmd.exe
+  const exe = prepareLaunch(
+    "tool",
+    ["--version"],
+    { PATH: "C:\\bin" },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.equal(exe.command, "C:\\bin\\tool.exe");
+  assert.deepEqual(exe.args, ["--version"]);
+  assert.equal(exe.spawnOptions.shell, false);
+  assert.equal(exe.spawnOptions.windowsHide, true);
+  assert.equal(exe.spawnOptions.windowsVerbatimArguments, undefined);
+
+  // Explicit bare extension works even when omitted from custom PATHEXT
+  const explicitCmd = prepareLaunch(
+    "my.cmd",
+    ["--version"],
+    { PATH: "C:\\alt", PATHEXT: ".EXE" },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.equal(explicitCmd.command, "C:\\Windows\\System32\\cmd.exe");
+  assert.ok(explicitCmd.args[4]!.includes('"C:\\alt\\my.cmd"'));
+
+  const explicitExe = prepareLaunch(
+    "tool.exe",
+    ["--version"],
+    { PATH: "C:\\bin", PATHEXT: ".CMD" },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.equal(explicitExe.command, "C:\\bin\\tool.exe");
+
+  // Dotted basename resolves via PATHEXT
+  const dotted = prepareLaunch(
+    "agy.dev",
+    ["acp"],
+    { PATH: "C:\\bin" },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.ok(dotted.args[4]!.includes('"C:\\bin\\agy.dev.cmd"'));
+
+  // Quoted PATH entry
+  const quoted = prepareLaunch(
+    "wrap",
+    [],
+    { PATH: '"C:\\Program Files\\My Tools"' },
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.ok(quoted.args[4]!.includes('"C:\\Program Files\\My Tools\\wrap.cmd"'));
+
+  // Path-qualified custom extensionless PE binary falls back to exact match
+  const custom = prepareLaunch(
+    "C:\\custom\\agy.bin",
+    ["acp"],
+    {},
+    { platform: "win32", isFile, hostEnv },
+  );
+  assert.equal(custom.command, "C:\\custom\\agy.bin");
+
+  // Unresolved bare command throws coded ENOENT (never falls back to untrusted cwd)
+  assert.throws(
+    () => prepareLaunch("missing", [], { PATH: ".;.\\bin;C:\\bin" }, { platform: "win32", isFile, hostEnv }),
+    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /启动/.test(err.message),
+  );
+
+  // Missing path-qualified .cmd throws coded ENOENT (never invokes cmd.exe)
+  assert.throws(
+    () => prepareLaunch("C:\\missing\\agy.cmd", [], {}, { platform: "win32", isFile, hostEnv }),
+    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /启动/.test(err.message),
+  );
+
+  // Control characters rejected
+  assert.throws(
+    () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\nbad"], {}, { platform: "win32", isFile, hostEnv }),
+    /控制字符/,
+  );
+  assert.throws(
+    () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\0bad"], {}, { platform: "win32", isFile, hostEnv }),
+    /控制字符/,
+  );
+});
+
+test("escapeCmdArg double-escapes cmd metacharacters and percent signs", () => {
+  const escaped = escapeCmdArg('C:\\a b\\c&d 100%PATH% !OS! "q"');
+  assert.ok(escaped.includes("^^^%"));
+  assert.ok(escaped.includes("^^^&"));
+  assert.ok(escaped.includes("^^^!"));
+});
+
+test("execLaunch handles pre-aborted AbortSignal, ENOENT, maxBuffer, and secret redaction", async () => {
+  const abort = new AbortController();
+  abort.abort(new Error("PRIVATE_ABORT_SECRET"));
+  await assert.rejects(
+    execLaunch(process.execPath, ["-e", "console.log('ok')"], {
+      env: {},
+      signal: abort.signal,
+    }),
+    (err: Error) => err.name === "AbortError" && !err.message.includes("PRIVATE_ABORT_SECRET") && err.cause === undefined,
+  );
+
+  await assert.rejects(
+    execLaunch(process.execPath, ["-e", "console.error('PRIVATE_STDERR');process.exit(2)"], {
+      env: {},
+      timeout: 5000,
+      maxBuffer: 8192,
+    }),
+    (err: Error) => !err.message.includes("PRIVATE_STDERR") && err.cause === undefined,
+  );
+
+  await assert.rejects(
+    execLaunch(process.execPath, ["-e", "process.stdout.write('x'.repeat(20000))"], {
+      env: {},
+      timeout: 5000,
+      maxBuffer: 4096,
+    }),
+    (err: Error) => err.cause === undefined,
+  );
+});
+
+test("win32 integration: .cmd wrapper in spaced path round-trips special args and scoped env", { skip: process.platform !== "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agy cmd "));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bat = join(dir, "my wrapper.cmd");
+  writeFileSync(
+    bat,
+    `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+  );
+  const specialArgs = ["acp", "--dir", "C:\\a b\\c&d", "100%PATH%ok", "!OS!", 'a"b', "x|y<z>", ""];
+  const { stdout } = await execLaunch(bat, specialArgs, {
+    env: {}, // scoped env without ComSpec or PATH
+    timeout: 5000,
+    maxBuffer: 65536,
+  });
+  assert.deepEqual(JSON.parse(stdout.trim()), specialArgs);
+});
+```
+
+- [ ] **Step 2: Run test to verify it fails**
+
+Run: `node --import tsx --test tests/platform.test.ts`
+Expected: FAIL because `server/platform.ts` does not exist yet.
+
+- [ ] **Step 3: Implement `server/platform.ts`**
+
+Create `server/platform.ts`:
+
+```ts
+import { spawn } from "node:child_process";
+import { statSync } from "node:fs";
+import path from "node:path";
+import { execCommand } from "@getpaseo/plugin/server";
+import { stopProcessGroup } from "./process-group";
+
+const LAUNCHABLE_EXTS = new Set([".COM", ".EXE", ".BAT", ".CMD"]);
+const DEFAULT_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
+const HAS_LAUNCHABLE_EXT = /\.(?:com|exe|bat|cmd)$/i;
+const BATCH_EXT = /\.(?:cmd|bat)$/i;
+const WINDOWS_ABS_DIR = /^(?:[A-Za-z]:[\\/]|\\\\(?![.?])[^\\/]+[\\/][^\\/]+)/;
+const LAUNCH_NOT_FOUND_ERROR = "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";
+const CONTROL_CHAR_ERROR = "启动参数包含不受支持的控制字符。";
+
+export function getEnv(
+  env: Readonly<Record<string, string | undefined>>,
+  name: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  if (platform !== "win32") return undefined;
+  const lower = name.toLowerCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toLowerCase() === lower) return v;
+  }
+  return undefined;
+}
+
+export function mergeEnv(
+  base: Readonly<Record<string, string>>,
+  override: Readonly<Record<string, string>>,
+  platform: NodeJS.Platform = process.platform,
+): Record<string, string> {
+  if (platform !== "win32") return { ...base, ...override };
+  const result: Record<string, string> = {};
+  const index = new Map<string, string>();
+  const apply = (source: Readonly<Record<string, string>>) => {
+    for (const [key, value] of Object.entries(source)) {
+      const lower = key.toLowerCase();
+      const prev = index.get(lower);
+      if (prev !== undefined && prev !== key) delete result[prev];
+      result[key] = value;
+      index.set(lower, key);
+    }
+  };
+  apply(base);
+  apply(override);
+  return result;
+}
+
+export function escapeCmdArg(arg: string): string {
+  let s = String(arg);
+  s = s.replace(/(\\*)"/g, '$1$1\\"');
+  s = s.replace(/(\\*)$/, "$1$1");
+  s = `"${s}"`;
+  s = s.replace(/([()%!^"<>&|])/g, "^$1");
+  s = s.replace(/([()%!^"<>&|])/g, "^$1");
+  return s;
+}
+
+export interface PreparedLaunch {
+  command: string;
+  args: string[];
+  spawnOptions: {
+    shell: false;
+    detached: boolean;
+    windowsHide?: boolean;
+    windowsVerbatimArguments?: boolean;
+  };
+}
+
+export interface PrepareLaunchOptions {
+  cwd?: string;
+  platform?: NodeJS.Platform;
+  isFile?: (filePath: string) => boolean;
+  hostEnv?: Readonly<Record<string, string | undefined>>;
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function notFoundError(): NodeJS.ErrnoException {
+  return Object.assign(new Error(LAUNCH_NOT_FOUND_ERROR), { code: "ENOENT" });
+}
+
+export function prepareLaunch(
+  command: string,
+  args: readonly string[],
+  env: Readonly<Record<string, string>>,
+  options: PrepareLaunchOptions = {},
+): PreparedLaunch {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "win32") {
+    return {
+      command,
+      args: [...args],
+      spawnOptions: { shell: false, detached: true },
+    };
+  }
+  if (command.includes("\0") || args.some((a) => a.includes("\0")))
+    throw new Error(CONTROL_CHAR_ERROR);
+  if (command.trim() === "") throw notFoundError();
+
+  const isFile = options.isFile ?? isRegularFile;
+  const hostEnv = options.hostEnv ?? process.env;
+  const rawExt = getEnv(env, "PATHEXT", platform) || DEFAULT_PATHEXT.join(";");
+  const pathExts = rawExt
+    .split(";")
+    .map((e) => e.trim())
+    .filter((e) => e.length > 0 && LAUNCHABLE_EXTS.has(e.toUpperCase()));
+  const exts = pathExts.length > 0 ? pathExts : DEFAULT_PATHEXT;
+
+  const probeWithPathExt = (
+    basePath: string,
+    allowExactFallback: boolean,
+  ): string | undefined => {
+    if (HAS_LAUNCHABLE_EXT.test(basePath))
+      return isFile(basePath) ? basePath : undefined;
+    for (const ext of exts) {
+      const candidate = basePath + ext;
+      if (isFile(candidate)) return candidate;
+    }
+    if (allowExactFallback && isFile(basePath)) return basePath;
+    return undefined;
+  };
+
+  let resolvedCommand: string;
+  const pathQualified =
+    command.includes("/") || command.includes("\\") || /^[A-Za-z]:/.test(command);
+  if (pathQualified) {
+    const resolved = path.win32.resolve(options.cwd ?? process.cwd(), command);
+    const match = probeWithPathExt(resolved, true);
+    if (match === undefined && BATCH_EXT.test(resolved)) throw notFoundError();
+    resolvedCommand = match ?? resolved;
+  } else {
+    const rawPath = getEnv(env, "PATH", platform) ?? "";
+    let match: string | undefined;
+    for (const rawDir of rawPath.split(";")) {
+      const dir = rawDir.trim().replace(/^"(.*)"$/, "$1").trim();
+      if (!dir || !WINDOWS_ABS_DIR.test(dir)) continue;
+      match = probeWithPathExt(path.win32.join(dir, command), false);
+      if (match) break;
+    }
+    if (match === undefined) throw notFoundError();
+    resolvedCommand = match;
+  }
+
+  if (!BATCH_EXT.test(resolvedCommand)) {
+    return {
+      command: resolvedCommand,
+      args: [...args],
+      spawnOptions: { shell: false, detached: false, windowsHide: true },
+    };
+  }
+
+  if (
+    /[\r\n\0"]/.test(resolvedCommand) ||
+    args.some((a) => /[\r\n\0]/.test(a))
+  )
+    throw new Error(CONTROL_CHAR_ERROR);
+
+  const cmdPart = `"${resolvedCommand.replace(/%/g, '"^%"')}"`;
+  const commandLine = [cmdPart, ...args.map(escapeCmdArg)].join(" ");
+  const systemRoot =
+    getEnv(env, "SystemRoot", platform) || getEnv(hostEnv, "SystemRoot", platform);
+  const comSpec =
+    getEnv(env, "ComSpec", platform) ||
+    getEnv(hostEnv, "ComSpec", platform) ||
+    (systemRoot ? path.win32.join(systemRoot, "System32", "cmd.exe") : "cmd.exe");
+
+  return {
+    command: comSpec,
+    args: ["/d", "/v:off", "/s", "/c", `"${commandLine}"`],
+    spawnOptions: {
+      shell: false,
+      detached: false,
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    },
+  };
+}
+
+export interface ExecLaunchOptions {
+  env: Readonly<Record<string, string>>;
+  cwd?: string;
+  timeout?: number;
+  maxBuffer?: number;
+  signal?: AbortSignal;
+}
+
+function makeAbortError(): Error {
+  const err = new Error("Command execution aborted.");
+  err.name = "AbortError";
+  return err;
+}
+
+export async function execLaunch(
+  command: string,
+  args: readonly string[],
+  options: ExecLaunchOptions,
+): Promise<{ stdout: string }> {
+  if (process.platform !== "win32") {
+    return execCommand(command, [...args], {
+      env: options.env as Record<string, string>,
+      cwd: options.cwd,
+      timeout: options.timeout,
+      maxBuffer: options.maxBuffer,
+      signal: options.signal,
+    });
+  }
+  if (options.signal?.aborted) throw makeAbortError();
+
+  const normalizedEnv = mergeEnv(options.env, {}, "win32");
+  const prepared = prepareLaunch(command, args, normalizedEnv, {
+    cwd: options.cwd,
+    platform: "win32",
+  });
+  const maxBuffer = options.maxBuffer ?? 1024 * 1024;
+  const spawnedAt = Date.now();
+
+  return new Promise<{ stdout: string }>((resolve, reject) => {
+    const child = spawn(prepared.command, prepared.args, {
+      ...prepared.spawnOptions,
+      cwd: options.cwd,
+      env: normalizedEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let settled = false;
+    let aborting = false;
+    let exitedAt: number | undefined;
+    let stdoutClosed = false;
+    let stderrClosed = false;
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const stdoutChunks: Buffer[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanupListeners = () => {
+      if (timer) clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onSignalAbort);
+    };
+    const isOpen = (s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean }, flag: boolean) =>
+      !flag && !s.readableEnded && !s.destroyed;
+    const hasOpenPipes = () =>
+      isOpen(child.stdout, stdoutClosed) || isOpen(child.stderr, stderrClosed);
+
+    const abortRun = (error: Error) => {
+      if (settled || aborting) return;
+      aborting = true;
+      cleanupListeners();
+      void stopProcessGroup(child.pid, 0, {
+        spawnedAt,
+        rootExited: () =>
+          exitedAt !== undefined ||
+          child.exitCode !== null ||
+          child.signalCode !== null,
+        rootExitedAt: () => exitedAt,
+        hasOpenPipes,
+      }).finally(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      });
+    };
+
+    const onSignalAbort = () => abortRun(makeAbortError());
+    options.signal?.addEventListener("abort", onSignalAbort, { once: true });
+
+    if (options.timeout !== undefined && options.timeout > 0) {
+      timer = setTimeout(
+        () => abortRun(new Error("Command timed out.")),
+        options.timeout,
+      );
+      timer.unref();
+    }
+
+    child.once("exit", () => {
+      exitedAt = Date.now();
+    });
+    child.stdout.once("end", () => {
+      stdoutClosed = true;
+    });
+    child.stdout.once("close", () => {
+      stdoutClosed = true;
+    });
+    child.stderr.once("end", () => {
+      stderrClosed = true;
+    });
+    child.stderr.once("close", () => {
+      stderrClosed = true;
+    });
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      if (settled || aborting) return;
+      stdoutBytes += chunk.byteLength;
+      if (stdoutBytes > maxBuffer) {
+        abortRun(new Error("Command output exceeded maxBuffer."));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (settled || aborting) return;
+      stderrBytes += chunk.byteLength;
+      if (stderrBytes > maxBuffer) {
+        abortRun(new Error("Command output exceeded maxBuffer."));
+      }
+    });
+
+    child.once("error", () => {
+      if (settled || aborting) return;
+      settled = true;
+      cleanupListeners();
+      reject(new Error("Command execution failed."));
+    });
+    child.once("close", (code, signalName) => {
+      if (settled || aborting) return;
+      settled = true;
+      cleanupListeners();
+      if (code === 0 && signalName === null) {
+        resolve({ stdout: Buffer.concat(stdoutChunks).toString("utf8") });
+      } else {
+        reject(new Error("Command execution failed."));
+      }
+    });
+  });
+}
+```
+
+- [ ] **Step 4: Run tests & typecheck to verify Task 2 passes**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/platform.test.ts }`
+Expected: `tsc --noEmit` exits 0; all tests in `tests/platform.test.ts` PASS.
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add server/platform.ts tests/platform.test.ts
+git commit -m "feat(win32): add platform launch resolver, env helpers, and execLaunch"
+```
+
+---
+
+### Task 3: Windows Transport Integration & Transport Tests (`server/transport.ts`)
+
+**Files:**
+- Modify: `server/transport.ts:1-362`
+- Modify: `tests/transport.test.ts:53-117`
+- Modify: `tests/transport-regression.test.ts:27-48`
+- Modify: `tests/stream-pressure.test.ts:9-15`
+- Modify: `tests/platform.test.ts` (append Windows `.cmd` `createTransport` integration test)
+
+**Interfaces:**
+- Consumes: `mergeEnv`, `prepareLaunch` from `./platform`; `stopProcessGroup` from `./process-group`.
+- Produces: `createTransport(launch, context, hint, limits?, onFailure?): OwnedTransport` (signature unchanged; works on `win32` as well as POSIX).
+
+- [ ] **Step 1: Read `docs/acp-stall-recovery.md` (mandatory per `CLAUDE.md`) and update transport tests first**
+
+1. Update `tests/transport.test.ts`:
+   - Import `realpathSync` from `"node:fs"` and `tmpdir` from `"node:os"`.
+   - In `"cleanup owns descendants even after the launcher exits"` (lines 62–77), update the child spawn options so Windows actually detaches the grandchild from libuv's default job and assert liveness before `t.close()`:
+     ```ts
+     test("cleanup owns descendants even after the launcher exits", async () => {
+       const t = make(
+         `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:['ignore','inherit','inherit'],detached:process.platform==='win32',windowsHide:true});console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{pid:c.pid}}));setTimeout(()=>process.exit(0),60);`,
+       );
+       const m = await t.stream.readable.getReader().read();
+       const pid = (m.value as { result: { pid: number } }).result.pid;
+       try {
+         await sleep(120);
+         assert.equal(alive(pid), true);
+         await t.close();
+         await sleep(80);
+         assert.equal(alive(pid), false);
+       } finally {
+         if (alive(pid)) process.kill(pid, "SIGKILL");
+         await t.close();
+       }
+     });
+     ```
+   - In `"native cwd and environment are preserved"` (lines 94–117), replace `"/tmp"` and `"/private/tmp"` with `const expectedCwd = realpathSync.native(tmpdir());`.
+
+2. Update `tests/transport-regression.test.ts:27-31`:
+   ```ts
+   test("stdin EPIPE cannot discard a final stdout reply", async () => {
+     const code =
+       process.platform === "win32"
+         ? `const {spawn}=require('node:child_process');spawn(process.execPath,['-e',"setTimeout(()=>{console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{ready:true}}));setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:2,result:{final:true}})),40);setTimeout(()=>process.exit(0),80);},40)"],{stdio:['ignore','inherit','inherit'],detached:true,windowsHide:true});process.exit(0);`
+         : `require('node:fs').closeSync(0);console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{ready:true}}));setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:2,result:{final:true}})),30);setTimeout(()=>process.exit(0),70);`;
+     const t = make(code);
+   ```
+
+3. Update `tests/stream-pressure.test.ts:9`:
+   ```ts
+   test("slow consumption backpressures a large producer and preserves every frame", { timeout: process.platform === "win32" ? 30000 : 15000 }, async () => {
+   ```
+
+4. Append Windows `.cmd` `createTransport` integration test (including CWD-hijack decoy verification) to `tests/platform.test.ts`:
+   ```ts
+   import { createTransport } from "../server/transport.ts";
+
+   test("win32 integration: createTransport supports .cmd wrapper and never executes cwd decoy on ENOENT", { skip: process.platform !== "win32" }, async (t) => {
+     const dir = mkdtempSync(join(tmpdir(), "agy-tr-"));
+     t.after(() => rmSync(dir, { recursive: true, force: true }));
+     const bat = join(dir, "echo acp.cmd");
+     writeFileSync(
+       bat,
+       `@echo off\r\n"${process.execPath}" -e "require('node:readline').createInterface({input:process.stdin}).on('line',l=>{const m=JSON.parse(l);console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{ok:true}}))})" %*\r\n`,
+     );
+     const tr = createTransport(
+       { command: bat, args: [], env: {} },
+       { cwd: dir, env: {} },
+       () => {},
+     );
+     try {
+       const w = tr.stream.writable.getWriter();
+       const r = tr.stream.readable.getReader();
+       await w.write({ jsonrpc: "2.0", id: 7, method: "initialize", params: {} });
+       assert.deepEqual((await r.read()).value, { jsonrpc: "2.0", id: 7, result: { ok: true } });
+     } finally {
+       await tr.close();
+     }
+
+     // Decoy agy.cmd in untrusted cwd must NEVER be executed when bare command is missing from PATH
+     writeFileSync(join(dir, "decoy-agy.cmd"), "@echo off\r\necho HIJACKED\r\n");
+     const missing = createTransport(
+       { command: "decoy-agy", args: [], env: { PATH: "" } },
+       { cwd: dir, env: {} },
+       () => {},
+     );
+     try {
+       await assert.rejects(missing.stream.readable.getReader().read(), /启动/);
+     } finally {
+       await missing.close();
+       await missing.finished;
+     }
+   });
+   ```
+
+- [ ] **Step 2: Run transport tests to verify they currently fail on `win32`**
+
+Run: `node --import tsx --test tests/transport.test.ts`
+Expected: FAIL with `"当前进程管理实现仅支持 macOS / Linux。"` on Windows.
+
+- [ ] **Step 3: Update `server/transport.ts` for cross-platform Windows support**
+
+Modify `server/transport.ts`:
+1. Import `mergeEnv, prepareLaunch, type PreparedLaunch` from `./platform`.
+2. Remove lines 61–62 (`if (process.platform === "win32") throw ...`).
+3. Validate `limits` as before, create `const watch = new Watch(limits);`, compute `const mergedEnv = mergeEnv(launch.env, context.env);`, and resolve via `prepareLaunch(launch.command, launch.args, mergedEnv, { cwd: context.cwd })` inside `try/catch`:
+   - On catch, extract `const message = error instanceof Error ? error.message : "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";`, call `onFailure(message)`, and return a pre-failed `OwnedTransport`:
+     ```ts
+     const err = new Error(message);
+     const stream: AcpStream = {
+       readable: new ReadableStream<AcpStreamMessage>({
+         start(c) { c.error(err); },
+       }),
+       writable: new WritableStream<AcpStreamMessage>({
+         write() { throw err; },
+       }),
+     };
+     return {
+       stream,
+       close: () => Promise.resolve(),
+       finished: Promise.resolve(),
+       pid: undefined,
+       watch,
+     };
+     ```
+4. Capture `const spawnedAt = Date.now();` immediately before `const child = spawn(prepared.command, prepared.args, { ...prepared.spawnOptions, cwd: context.cwd, env: mergedEnv, stdio: "pipe" });`.
+5. Track `let exitedAt: number | undefined;` (set inside `child.once("exit", ...)`) and `let drainDeferred = false;`.
+6. Define:
+   ```ts
+   const rootExited = () =>
+     exitedAt !== undefined ||
+     child.exitCode !== null ||
+     child.signalCode !== null;
+   const isPipeOpen = (
+     s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
+   ) => !s.readableEnded && !s.destroyed;
+   const hasOpenPipes = () => isPipeOpen(child.stdout) || isPipeOpen(child.stderr);
+   const stopOwned = () =>
+     (groupClosing ??= stopProcessGroup(child.pid, undefined, {
+       spawnedAt,
+       rootExited,
+       rootExitedAt: () => exitedAt,
+       hasOpenPipes,
+     }));
+   ```
+7. In `close()`: after `rejectPendingWrite?.(); child.stdin.destroy(); watch.activity.clear();`, add the Windows-only paused-stdout resume and 50ms clean-exit pipe settle before `await stopOwned()`:
+   ```ts
+   if (process.platform === "win32") {
+     if (child.stdout.isPaused()) child.stdout.resume();
+     if (rootExited() && hasOpenPipes()) {
+       await new Promise<void>((resolve) => {
+         let done = false;
+         const finishSettle = () => {
+           if (done) return;
+           done = true;
+           clearTimeout(settleTimer);
+           child.stdout.off("end", check);
+           child.stdout.off("close", check);
+           child.stderr.off("end", check);
+           child.stderr.off("close", check);
+           resolve();
+         };
+         const check = () => {
+           if (!hasOpenPipes()) finishSettle();
+         };
+         child.stdout.on("end", check);
+         child.stdout.on("close", check);
+         child.stderr.on("end", check);
+         child.stderr.on("close", check);
+         const settleTimer = setTimeout(finishSettle, 50);
+         settleTimer.unref();
+         check();
+       });
+     }
+   }
+   ```
+8. Update `drainThenClose()`:
+   ```ts
+   const drainThenClose = () => {
+     if (closed || exitTimer) return;
+     if (process.platform === "win32") {
+       if (!isPipeOpen(child.stdout)) return;
+       if (child.stdout.isPaused()) {
+         drainDeferred = true;
+         return;
+       }
+     }
+     // Do not manufacture EOF while stdout is paused with unread final frames.
+     // Reap pipe-holding descendants; only the real stdout 'end' flushes the decoder.
+     exitTimer = setTimeout(() => {
+       exitTimer = undefined;
+       if (closed) return;
+       if (process.platform === "win32") {
+         if (!isPipeOpen(child.stdout)) return;
+         if (child.stdout.isPaused()) {
+           drainDeferred = true;
+           return;
+         }
+       }
+       void stopOwned().then((error) => {
+         if (error) {
+           recordFailure(error);
+           hint(error);
+           void close();
+         }
+       });
+     }, 1000);
+     exitTimer.unref();
+   };
+   ```
+9. In `stream.readable.pull()` right after `child.stdout.resume();`:
+   ```ts
+   if (process.platform === "win32" && drainDeferred) {
+     drainDeferred = false;
+     drainThenClose();
+   }
+   ```
+
+- [ ] **Step 4: Run transport, regression, pressure, and platform tests**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts tests/stop-pressure.test.ts tests/platform.test.ts }`
+Expected: All tests PASS on Windows.
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add server/transport.ts tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts tests/platform.test.ts
+git commit -m "feat(win32): enable Windows transport with backpressure deferral and cmd wrapper support"
+```
+
+---
+
+### Task 4: Cross-Platform `session-cwd` Normalization (`server/session-cwd.ts`)
+
+**Files:**
+- Modify: `server/session-cwd.ts:1-83`
+- Modify: `tests/session-cwd.test.ts:1-215`
+
+**Interfaces:**
+- Consumes: Node built-ins (`node:fs`, `node:path`, `node:url`).
+- Produces (exported from `server/session-cwd.ts`):
+  - `normalizeSessionCwd(cwd: string, fs?: { lstat: StatPath; stat: StatPath }, platform?: NodeJS.Platform): string`
+  - `normalizeSessionCwds(sessions: readonly ProviderSessionSummary[], normalize?: (cwd: string) => string): ProviderSessionSummary[]`
+
+- [ ] **Step 1: Update `tests/session-cwd.test.ts` with cross-platform Windows & POSIX cases**
+
+Modify `tests/session-cwd.test.ts`:
+1. Line 25 & line 100: replace `"a+b #?%&"` with `process.platform === "win32" ? "a+b #%&" : "a+b #?%&"`.
+2. Lines 69–87 (`symlinkSync`): pass `process.platform === "win32" ? "junction" : undefined` as the 3rd argument to `symlinkSync`, catching `EPERM` on `win32` via `t.skip("junction creation not permitted")`.
+3. Lines 89–96: test `"file:/"`, `"file:///"`, `"file://localhost/"`, `"FILE://LOCALHOST/"` with explicit `platform: "linux"` asserting `"/"`, AND test `platform: "win32"` asserting they remain unchanged (drive-less URLs), plus `"file:///C:/a%20b"` / `"file://localhost/C:/a%20b"` / `"FILE:/C:/%E4%B8%AD%E6%96%87"` converting to `"C:\\a b"` / `"C:\\中文"`.
+4. Line 120: split `"C:\\a%20b"` out of the platform-neutral loop and assert it is unchanged on `platform: "linux"`, while drive-relative/drive-less/device/NT/percent-SMB paths (`"C:a%20b"`, `"/a%20b"`, `"\\a%20b"`, `"\\\\.\\pipe\\a%20b"`, `"\\\\?\\C:\\a%20b"`, `"\\\\??\\C:\\a%20b"`, `"\\\\host%20a\\share\\b"`) are unchanged without stat on `platform: "win32"`.
+5. Lines 131–136: add Windows backslash traversal assertions (`C:\\tmp\\${name}\\child`) on `platform: "win32"`.
+6. Lines 138–183 (`EACCES`/`EPERM`/`EIO`/`ENOTDIR`, explicit `ENOENT`, `lstat`/`stat` probe): run each assertion against BOTH `["linux", "/fixture/space%20name", "/fixture/space name"]` AND `["win32", "C:\\fixture\\space%20name", "C:\\fixture\\space name"]` (and `"\\\\server\\share\\a%20b"` → `"\\\\server\\share\\a b"` on `win32`).
+
+- [ ] **Step 2: Run `tests/session-cwd.test.ts` to verify new Windows assertions fail**
+
+Run: `node --import tsx --test tests/session-cwd.test.ts`
+Expected: FAIL on Windows backslash traversal, `platform` parameter, and device/NT/UNC guards.
+
+- [ ] **Step 3: Implement cross-platform hardening in `server/session-cwd.ts`**
+
+Update `server/session-cwd.ts`:
+
+```ts
+import { lstatSync, statSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { ProviderSessionSummary } from "@getpaseo/plugin/server/provider";
+
+type StatPath = (path: string) => { isDirectory(): boolean };
+
+const WINDOWS_DRIVE_ABS = /^[A-Za-z]:[\\/]/;
+const WINDOWS_STRICT_UNC = /^\\\\(?![.?])[^\\/%?]+[\\/][^\\/%?]+[\\/]/;
+
+function isSafeAbsolutePath(cwd: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32")
+    return WINDOWS_DRIVE_ABS.test(cwd) || WINDOWS_STRICT_UNC.test(cwd);
+  return path.posix.isAbsolute(cwd);
+}
+
+/** Normalize ACP session summaries only; never rewrite persistence or history. */
+export function normalizeSessionCwd(
+  cwd: string,
+  fs: { lstat: StatPath; stat: StatPath } = { lstat: lstatSync, stat: statSync },
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const sep = platform === "win32" ? /[\\/]/ : "/";
+  // Do not introduce separators, NULs, or encoded dot-segment traversal.
+  // fileURLToPath alone does not reject %5C or %00 on POSIX.
+  if (
+    /%(?:2f|5c|00)/i.test(cwd) ||
+    cwd.includes("\0") ||
+    cwd.split(sep).some((segment) => {
+      if (!/%2e/i.test(segment)) return false;
+      const decoded = segment.replace(/%2e/gi, ".");
+      return decoded === "." || decoded === "..";
+    })
+  )
+    return cwd;
+
+  if (/^file:/i.test(cwd)) {
+    // A file URL is unambiguous: convert once, even if its directory has gone.
+    // Reject relative/ambiguous URLs rather than letting URL parsing silently
+    // strip controls, reinterpret backslashes, or discard query/fragment data.
+    // An authority without a path (file:// or file://localhost) must not
+    // silently become the root directory. Explicit file:/// is still valid on POSIX.
+    if (
+      !/^file:(?:\/(?!\/)|\/\/(?:localhost)?\/)/i.test(cwd) ||
+      /[\\?#\u0000-\u0020]/.test(cwd)
+    )
+      return cwd;
+    try {
+      return fileURLToPath(cwd, { windows: platform === "win32" });
+    } catch {
+      return cwd;
+    }
+  }
+
+  if (!isSafeAbsolutePath(cwd, platform) || !cwd.includes("%")) return cwd;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(cwd);
+  } catch {
+    return cwd;
+  }
+  if (decoded === cwd) return cwd;
+
+  // At most two synchronous probes per candidate preserve SDK event ordering,
+  // not a time bound on slow mounts. Existing entries (including dangling
+  // symlinks) win. Only ENOENT permits guessing; other errors are not absence.
+  try {
+    fs.lstat(cwd);
+    return cwd;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return cwd;
+  }
+  try {
+    return fs.stat(decoded).isDirectory() ? decoded : cwd;
+  } catch {
+    return cwd;
+  }
+}
+
+/** Cache only within one event: later lists must observe filesystem changes. */
+export function normalizeSessionCwds(
+  sessions: readonly ProviderSessionSummary[],
+  normalize: (cwd: string) => string = normalizeSessionCwd,
+): ProviderSessionSummary[] {
+  const cache = new Map<string, string>();
+  return sessions.map((session) => {
+    let cwd = cache.get(session.cwd);
+    if (cwd === undefined) {
+      cwd = normalize(session.cwd);
+      cache.set(session.cwd, cwd);
+    }
+    return { ...session, cwd };
+  });
+}
+```
+
+- [ ] **Step 4: Run `tests/session-cwd.test.ts` & typecheck**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/session-cwd.test.ts }`
+Expected: PASS.
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add server/session-cwd.ts tests/session-cwd.test.ts
+git commit -m "feat(win32): harden session-cwd normalization for Windows paths and file URLs"
+```
+
+---
+
+### Task 5: Cross-Platform `usage.ts`, `cli-version.ts`, `provider.ts` & Remaining Test Adaptations
+
+**Files:**
+- Modify: `server/usage.ts:1-211`
+- Modify: `server/cli-version.ts:1-26`
+- Modify: `server/provider.ts:1-75`
+- Modify: `tests/usage-hardening.test.ts:1-77`
+- Modify: `tests/provider.test.ts:65-75`
+- Modify: `tests/lifecycle.test.ts:233-242`
+- Modify: `tests/status-usage.test.ts:31-45`
+
+**Interfaces:**
+- Consumes: `execLaunch`, `mergeEnv`, `getEnv` from `./platform`.
+- Produces:
+  - `server/usage.ts`: exports `accountKey(env: ProviderLaunch["env"], platform?: NodeJS.Platform): string` (also testable directly) and `Usage` class (unchanged external contract).
+  - `server/cli-version.ts`: `checkCliVersion` using `execLaunch`.
+  - `server/provider.ts`: `provider()` using `execLaunch` in `installation.inspect` and `getEnv` for `SSH_*`.
+
+- [ ] **Step 1: Add failing Windows tests in `tests/usage-hardening.test.ts` and adapt `provider`/`lifecycle`/`status-usage` tests**
+
+1. Append Windows `accountKey` / `USERPROFILE` tests to `tests/usage-hardening.test.ts`:
+   ```ts
+   import { Usage, accountKey } from "../server/usage.ts";
+
+   test("accountKey normalizes Windows USERPROFILE, case-insensitive keys, and path casing", () => {
+     assert.equal(
+       accountKey({ UserProfile: "C:\\Users\\Alice" }, "win32"),
+       accountKey({ USERPROFILE: "c:\\users\\alice" }, "win32"),
+     );
+     assert.notEqual(
+       accountKey({ USERPROFILE: "C:\\Users\\Alice" }, "win32"),
+       accountKey({ USERPROFILE: "C:\\Users\\Bob" }, "win32"),
+     );
+     assert.equal(
+       accountKey({ HOME: "C:\\Users\\Alice" }, "win32"),
+       accountKey({ USERPROFILE: "C:\\Users\\Alice" }, "win32"),
+     );
+     assert.notEqual(
+       accountKey({ HOME: "/tmp/global-home" }, "linux"),
+       accountKey({ HOME: "/tmp/session-home" }, "linux"),
+     );
+   });
+   ```
+2. Update `tests/provider.test.ts`: import `tmpdir` from `"node:os"` and replace `cwd: "/tmp"` (line 68) with `cwd: tmpdir()`.
+3. Update `tests/lifecycle.test.ts:237`:
+   ```ts
+   ["signal-term", process.platform === "win32" ? "退出码 1" : "SIGTERM"],
+   ```
+4. Update `tests/status-usage.test.ts:32,39`:
+   ```ts
+   // line 32 (slow-init):
+   const result = await provider({
+     statusTimeoutMs: process.platform === "win32" ? 2000 : 1000,
+   }).status!({ launch: launch("slow-init") });
+   // line 39 (init-hang):
+   const result = await provider({
+     statusTimeoutMs: process.platform === "win32" ? 500 : 150,
+   }).status!({ launch: launch("init-hang") });
+   ```
+
+- [ ] **Step 2: Run `tests/usage-hardening.test.ts` to verify failure**
+
+Run: `node --import tsx --test tests/usage-hardening.test.ts`
+Expected: FAIL because `accountKey` is not yet exported / Windows-normalized.
+
+- [ ] **Step 3: Update `server/usage.ts`, `server/cli-version.ts`, and `server/provider.ts`**
+
+1. In `server/usage.ts`:
+   - Replace `import { execCommand } from "@getpaseo/plugin/server";` with `import { execLaunch, getEnv, mergeEnv } from "./platform";`.
+   - Export and update `accountKey`:
+     ```ts
+     export function accountKey(
+       env: ProviderLaunch["env"],
+       platform: NodeJS.Platform = process.platform,
+     ): string {
+       const p = platform === "win32" ? path.win32 : path.posix;
+       const antigravityHome = getEnv(env, "ANTIGRAVITY_HOME", platform);
+       const home =
+         platform === "win32"
+           ? (getEnv(env, "USERPROFILE", platform) ??
+             getEnv(env, "HOME", platform) ??
+             homedir())
+           : (env.HOME ?? homedir());
+       const resolved = p.resolve(
+         antigravityHome ?? p.join(home, ".gemini", "antigravity-cli"),
+       );
+       return hashAccountKey(platform === "win32" ? resolved.toLowerCase() : resolved);
+     }
+     ```
+   - In `discover`: merge session env via `mergeEnv(scope.launch.env, scope.kind === "session" ? scope.env : {})`.
+   - In `fetch`: replace `execCommand(...)` with `execLaunch(...)`.
+
+2. In `server/cli-version.ts`:
+   - Replace `import { execCommand } from "@getpaseo/plugin/server";` with `import { execLaunch } from "./platform";`.
+   - Replace `execCommand(...)` with `execLaunch(...)`.
+
+3. In `server/provider.ts`:
+   - Replace `import { execCommand } from "@getpaseo/plugin/server";` with `import { execLaunch, getEnv } from "./platform";`.
+   - In `installation.inspect` (line 43): replace `execCommand(...)` with `execLaunch(...)`.
+   - In `status` (lines 63–65): change `(key) => launch.env[key]` to `(key) => getEnv(launch.env, key)`.
+
+- [ ] **Step 4: Run full `pnpm typecheck` and full `pnpm test`**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }`
+Expected: `tsc --noEmit` exits 0; **all 25 test files** (24 existing + `tests/platform.test.ts`) PASS with 0 failures!
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add server/usage.ts server/cli-version.ts server/provider.ts tests/usage-hardening.test.ts tests/provider.test.ts tests/lifecycle.test.ts tests/status-usage.test.ts
+git commit -m "feat(win32): adapt usage, cli-version, provider, and cross-platform tests"
+```
+
+---
+
+### Task 6: Live Script Fix, Documentation Updates & Final Verification Gate
+
+**Files:**
+- Modify: `scripts/live-session-cwd.ts:5, 67`
+- Modify: `README.md`
+- Modify: `OVERVIEW.md`
+- Modify: `OVERVIEW.zh-CN.md`
+- Modify: `VALIDATION.md`
+
+**Interfaces:**
+- Consumes: Completed Tasks 1–5.
+- Produces: Windows-compatible live scripts, accurate bilingual documentation, and verified test counts in `VALIDATION.md`.
+
+- [ ] **Step 1: Fix `scripts/live-session-cwd.ts` for Windows 8.3 short paths**
+
+In `scripts/live-session-cwd.ts`:
+- Import `realpathSync` from `"node:fs"` (removing `realpath` from `"node:fs/promises"`).
+- Replace `const cwd = await realpath(join(root, "中文 空格"));` with `const cwd = realpathSync.native(join(root, "中文 空格"));`.
+
+- [ ] **Step 2: Run full test suite + repeat runs of timing-critical tests and capture exact counts**
+
+Run:
+```powershell
+pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }
+for ($i = 1; $i -le 3; $i++) {
+  node --import tsx --test tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts tests/stop-pressure.test.ts tests/status-usage.test.ts tests/lifecycle.test.ts
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+```
+Expected: `pnpm typecheck` passes, full `pnpm test` passes with exact test count recorded, and 3× repeated timing-critical suite runs pass with zero flakes.
+
+- [ ] **Step 3: Update `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, and `VALIDATION.md`**
+
+1. **`README.md`**:
+   - Update **Requirements** (`**OS**: macOS, Linux, or Windows`).
+   - Update **Stability at a Glance** & **Engineering Details** to describe both POSIX process-group cleanup (`SIGTERM` → 1s grace → `SIGKILL`) and Windows 3-phase process-tree cleanup (`stdin` EOF grace → `taskkill /T /F` → read-only CIM orphan sweep with PID-reuse guards, supporting `.exe` and `.cmd`/`.bat` wrappers).
+   - Add Windows **Known Boundaries** (without a Win32 Job Object, multi-hop exited-intermediate orphans cannot be linked by a single `ParentProcessId` snapshot, and hard-killing the Paseo daemon itself does not auto-reap children; Windows child termination reports exit codes rather than POSIX signals).
+2. **`OVERVIEW.md` & `OVERVIEW.zh-CN.md`**:
+   - Update OS requirements and reliability table/boundaries consistently in both English and Chinese (no overclaiming).
+3. **`VALIDATION.md`**:
+   - Append a Windows support verification section recording the exact Node.js version, OS, `pnpm typecheck` result, exact `pnpm test` pass/skip count, 3× timing-critical repeat run result, and (if explicitly requested by the user) live `agy.exe` test outcomes (`pnpm test:live --confirm-live` & `scripts/live-session-cwd.ts --confirm-live`).
+
+- [ ] **Step 4: Run final gate (`pnpm typecheck`, `pnpm test`, `git diff --check`)**
+
+Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -eq 0) { git diff --check }`
+Expected: All three commands exit 0 with zero trailing whitespace or conflict markers.
+
+- [ ] **Step 5: Commit**
+
+```powershell
+git add scripts/live-session-cwd.ts README.md OVERVIEW.md OVERVIEW.zh-CN.md VALIDATION.md
+git commit -m "docs: document Windows support and update live-session-cwd for native realpath"
+```
