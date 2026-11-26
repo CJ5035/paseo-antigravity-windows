@@ -111,7 +111,7 @@ Expected: Installs locked dependencies from `pnpm-lock.yaml` without modifying `
 
 - [ ] **Step 2: Write failing unit tests in `tests/process-group.test.ts`**
 
-Append the following DI unit tests to `tests/process-group.test.ts` (keeping lines 1–57 completely untouched):
+Replace line 3 (`import { stopGroup } from "../server/process-group.ts";`) of `tests/process-group.test.ts` with:
 
 ```ts
 import {
@@ -122,7 +122,11 @@ import {
   type WindowsProcessInfo,
   type WindowsTreeOps,
 } from "../server/process-group.ts";
+```
 
+Keeping lines 4–57 completely untouched, append the following DI unit tests to the end of `tests/process-group.test.ts`:
+
+```ts
 function makeWinOps(overrides: Partial<WindowsTreeOps> = {}) {
   let now = 10_000;
   const calls: string[] = [];
@@ -376,6 +380,126 @@ test("stopWindowsTree Phase 3 handles mid-query PID reuse when rootExited lags, 
     listProcesses: async () => [],
   });
   assert.ok(await stopWindowsTree(orphan.ops, 0));
+});
+
+test("stopWindowsTree Phase 2 taskkill ok with persistent open pipes and not_found branches", async () => {
+  // taskkillTree ok + hasOpenPipes stays true past 200ms -> falls through to Phase 3
+  let alive = true;
+  const openAfterOk = makeWinOps({
+    isAlive: () => alive,
+    hasOpenPipes: () => true,
+    taskkillTree: async (pid) => {
+      openAfterOk.calls.push(`taskkillTree:${pid}`);
+      alive = false;
+      return "ok";
+    },
+    listProcesses: async () => {
+      openAfterOk.calls.push("listProcesses");
+      return [];
+    },
+  });
+  assert.ok(await stopWindowsTree(openAfterOk.ops, 40));
+  assert.deepEqual(openAfterOk.calls, ["taskkillTree:5000", "listProcesses"]);
+
+  // taskkillTree not_found while rootGone() (exit race) -> enters Phase 3
+  let raceAlive = true;
+  const race = makeWinOps({
+    isAlive: () => raceAlive,
+    taskkillTree: async () => {
+      raceAlive = false;
+      return "not_found";
+    },
+  });
+  assert.equal(await stopWindowsTree(race.ops, 40), undefined);
+  assert.deepEqual(race.calls, ["listProcesses"]);
+
+  // taskkillTree not_found while !rootGone() -> routes to forceKillPid fallback
+  const stillLive = makeWinOps({
+    isAlive: () => true,
+    taskkillTree: async () => "not_found",
+    forceKillPid: (pid) => {
+      stillLive.calls.push(`forceKillPid:${pid}`);
+      return "denied";
+    },
+  });
+  assert.match((await stopWindowsTree(stillLive.ops, 40)) ?? "", /无法确认/);
+  assert.deepEqual(stillLive.calls, ["forceKillPid:5000"]);
+});
+
+test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, and CIM unavailable fallback", async () => {
+  // Survivor still alive after taskkillPids + budget exhausted -> synchronous forceKillPid runs even at remaining === 0
+  let survivorAlive = true;
+  const survivor = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: (pid) => pid === 7001 && survivorAlive,
+    hasOpenPipes: () => survivorAlive,
+    listProcesses: async () => {
+      survivor.advance(6000); // exhaust budget during CIM!
+      return [{ pid: 7001, parentPid: 5000, createdAtMs: 9_500 }];
+    },
+    forceKillPid: (pid) => {
+      survivor.calls.push(`forceKillPid:${pid}`);
+      survivorAlive = false;
+      return "ok";
+    },
+  });
+  assert.equal(await stopWindowsTree(survivor.ops, 0, 6000), undefined);
+  assert.deepEqual(survivor.calls, ["forceKillPid:7001"]);
+
+  // Survivor returns denied while isAlive -> safe Chinese permission error
+  const deniedSurvivor = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: (pid) => pid === 7001,
+    hasOpenPipes: () => true,
+    listProcesses: async () => [{ pid: 7001, parentPid: 5000, createdAtMs: 9_500 }],
+    taskkillPids: async () => "denied",
+    forceKillPid: () => "denied",
+  });
+  assert.match((await stopWindowsTree(deniedSurvivor.ops, 0)) ?? "", /系统拒绝信号/);
+
+  // Survivor ignores forceKillPid ("ok" but remains alive) -> returns safe bounded cleanup diagnostic
+  const stuckSurvivor = makeWinOps({
+    rootExited: () => true,
+    rootExitedAt: () => 9_900,
+    isAlive: (pid) => pid === 7001,
+    hasOpenPipes: () => false,
+    listProcesses: async () => [{ pid: 7001, parentPid: 5000, createdAtMs: 9_500 }],
+    taskkillPids: async () => "ok",
+    forceKillPid: () => "ok",
+  });
+  assert.ok(await stopWindowsTree(stuckSurvivor.ops, 0));
+
+  // listProcesses returns undefined -> safe diagnostic iff hasOpenPipes()
+  const cimFailOpen = makeWinOps({
+    rootExited: () => true,
+    isAlive: () => false,
+    hasOpenPipes: () => true,
+    listProcesses: async () => undefined,
+  });
+  assert.ok(await stopWindowsTree(cimFailOpen.ops, 0));
+
+  const cimFailClosed = makeWinOps({
+    isAlive: () => false,
+    hasOpenPipes: () => false,
+    listProcesses: async () => undefined,
+  });
+  assert.equal(await stopWindowsTree(cimFailClosed.ops, 0), undefined);
+
+  // Overall budgetMs enforcement across phases: Phase 2 consumes entire budget -> skips listProcesses
+  let phase2Alive = true;
+  const budgetCap = makeWinOps({
+    isAlive: () => phase2Alive,
+    hasOpenPipes: () => true,
+    taskkillTree: async () => {
+      budgetCap.advance(500);
+      phase2Alive = false;
+      return "not_found";
+    },
+  });
+  assert.ok(await stopWindowsTree(budgetCap.ops, 40, 200));
+  assert.deepEqual(budgetCap.calls, []);
 });
 ```
 
@@ -971,6 +1095,7 @@ test("prepareLaunch posix returns direct detached spawn", () => {
 
 test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable exts/relative PATH, and prevents CWD hijack", () => {
   const files = new Set([
+    "C:\\early\\agy", // extensionless POSIX script in earlier PATH dir (must be skipped!)
     "C:\\npm\\agy", // extensionless #!/bin/sh shim
     "C:\\npm\\agy.cmd",
     "C:\\npm\\agy.ps1",
@@ -981,14 +1106,16 @@ test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable ext
     "C:\\Program Files\\My Tools\\wrap.cmd",
     "C:\\alt\\my.cmd",
   ]);
-  const isFile = (p: string) => files.has(p);
+  // Directory names (not in `files`) return false from isFile, modeling statSync().isFile()
+  const lowerFiles = new Set([...files].map((f) => f.toLowerCase()));
+  const isFile = (p: string) => lowerFiles.has(p.toLowerCase());
   const hostEnv = { SystemRoot: "C:\\Windows" };
 
-  // Side-by-side #!/bin/sh + .cmd + .ps1/.js -> picks .cmd (filtered PATHEXT)
+  // Side-by-side #!/bin/sh + .cmd + .ps1/.js, preceded by relative PATH & earlier POSIX script -> picks C:\npm\agy.cmd
   const shim = prepareLaunch(
     "agy",
     ["acp", "C:\\a b\\c&d"],
-    { Path: ".;.\\bin;\\bin;C:bin;C:\\npm", PATHEXT: ".PS1;.JS;.EXE;.CMD" },
+    { Path: ".;.\\bin;\\bin;C:bin;C:\\early;C:\\npm", PATHEXT: ".PS1;.JS;.EXE;.CMD" },
     { platform: "win32", isFile, hostEnv },
   );
   assert.equal(shim.command, "C:\\Windows\\System32\\cmd.exe");
@@ -1000,6 +1127,22 @@ test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable ext
   assert.equal(shim.spawnOptions.windowsHide, true);
   assert.equal(shim.spawnOptions.windowsVerbatimArguments, true);
   assert.equal(shim.spawnOptions.detached, false);
+
+  // ComSpec precedence: env.ComSpec -> hostEnv.ComSpec -> hostEnv.SystemRoot
+  const fromEnvComSpec = prepareLaunch(
+    "agy",
+    [],
+    { PATH: "C:\\npm", ComSpec: "D:\\custom\\cmd.exe" },
+    { platform: "win32", isFile, hostEnv: { ComSpec: "E:\\host\\cmd.exe", SystemRoot: "C:\\Windows" } },
+  );
+  assert.equal(fromEnvComSpec.command, "D:\\custom\\cmd.exe");
+  const fromHostComSpec = prepareLaunch(
+    "agy",
+    [],
+    { PATH: "C:\\npm" },
+    { platform: "win32", isFile, hostEnv: { ComSpec: "E:\\host\\cmd.exe", SystemRoot: "C:\\Windows" } },
+  );
+  assert.equal(fromHostComSpec.command, "E:\\host\\cmd.exe");
 
   // Direct .exe skips cmd.exe
   const exe = prepareLaunch(
@@ -1071,7 +1214,7 @@ test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable ext
     (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /启动/.test(err.message),
   );
 
-  // Control characters rejected
+  // Control characters and quotes in batch path rejected
   assert.throws(
     () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\nbad"], {}, { platform: "win32", isFile, hostEnv }),
     /控制字符/,
@@ -1080,16 +1223,56 @@ test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable ext
     () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\0bad"], {}, { platform: "win32", isFile, hostEnv }),
     /控制字符/,
   );
+  assert.throws(
+    () => prepareLaunch('C:\\npm\\a"b.cmd', [], {}, { platform: "win32", isFile: () => true, hostEnv }),
+    /控制字符/,
+  );
 });
 
-test("escapeCmdArg double-escapes cmd metacharacters and percent signs", () => {
-  const escaped = escapeCmdArg('C:\\a b\\c&d 100%PATH% !OS! "q"');
+test("escapeCmdArg handles empty string, trailing backslashes, spaces, quotes, and metacharacters", () => {
+  assert.equal(escapeCmdArg(""), '^^^"^^^"');
+  assert.ok(escapeCmdArg("C:\\dir\\").includes('\\\\^^^"'));
+  const escaped = escapeCmdArg('C:\\a b\\c&d 100%PATH% !OS! "q" ^|< >');
   assert.ok(escaped.includes("^^^%"));
   assert.ok(escaped.includes("^^^&"));
   assert.ok(escaped.includes("^^^!"));
+  assert.ok(escaped.includes("^^^|"));
+  assert.ok(escaped.includes("^^^<"));
+  assert.ok(escaped.includes("^^^>"));
+  assert.ok(escaped.includes("^^^^"));
 });
 
-test("execLaunch handles pre-aborted AbortSignal, ENOENT, maxBuffer, and secret redaction", async () => {
+test("execLaunch decodes split UTF-8 stdout and rejects on abort, exit error, ENOENT, and maxBuffer", async () => {
+  const utf8 = await execLaunch(
+    process.execPath,
+    ["-e", "const b=Buffer.from('中文🚀');process.stdout.write(b.subarray(0,2));setTimeout(()=>process.stdout.write(b.subarray(2)),10);"],
+    { env: {}, timeout: 5000, maxBuffer: 8192 },
+  );
+  assert.equal(utf8.stdout, "中文🚀");
+
+  const abort = new AbortController();
+  abort.abort(new Error("PRIVATE_ABORT_SECRET"));
+  await assert.rejects(
+    execLaunch(process.execPath, ["-e", "console.log('ok')"], {
+      env: {},
+      signal: abort.signal,
+    }),
+    (err: Error) => err.name === "AbortError",
+  );
+
+  await assert.rejects(
+    execLaunch("/nonexistent/agy-binary", [], { env: {}, timeout: 5000 }),
+  );
+  await assert.rejects(
+    execLaunch(process.execPath, ["-e", "process.stdout.write('x'.repeat(20000))"], {
+      env: {},
+      timeout: 5000,
+      maxBuffer: 4096,
+    }),
+  );
+});
+
+test("win32 execLaunch redacts secrets, enforces stderr maxBuffer, and reaps stderr-only orphans on timeout", { skip: process.platform !== "win32" }, async () => {
   const abort = new AbortController();
   abort.abort(new Error("PRIVATE_ABORT_SECRET"));
   await assert.rejects(
@@ -1110,22 +1293,45 @@ test("execLaunch handles pre-aborted AbortSignal, ENOENT, maxBuffer, and secret 
   );
 
   await assert.rejects(
-    execLaunch(process.execPath, ["-e", "process.stdout.write('x'.repeat(20000))"], {
+    execLaunch(process.execPath, ["-e", "process.stderr.write('e'.repeat(20000))"], {
       env: {},
       timeout: 5000,
       maxBuffer: 4096,
     }),
     (err: Error) => err.cause === undefined,
   );
+
+  // Timeout with detached stderr-only orphan child must reject cleanly and reap the orphan
+  const dir = mkdtempSync(join(tmpdir(), "agy-stderr-"));
+  const pidFile = join(dir, "pid");
+  try {
+    await assert.rejects(
+      execLaunch(
+        process.execPath,
+        [
+          "-e",
+          `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:['ignore','ignore','inherit'],detached:true,windowsHide:true});require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(c.pid));process.exit(0);`,
+        ],
+        { env: {}, timeout: 400, maxBuffer: 8192 },
+      ),
+    );
+    const { readFileSync } = await import("node:fs");
+    const orphanPid = Number(readFileSync(pidFile, "utf8").trim());
+    let alive = true;
+    try { process.kill(orphanPid, 0); } catch { alive = false; }
+    assert.equal(alive, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
-test("win32 integration: .cmd wrapper in spaced path round-trips special args and scoped env", { skip: process.platform !== "win32" }, async (t) => {
+test("win32 integration: .cmd wrapper in spaced path round-trips special args, --version, and reaps tree on timeout", { skip: process.platform !== "win32" }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "agy cmd "));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const bat = join(dir, "my wrapper.cmd");
   writeFileSync(
     bat,
-    `@echo off\r\n"${process.execPath}" -e "console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
+    `@echo off\r\n"${process.execPath}" -e "if(process.argv.includes('--version')){console.log('1.5.17');process.exit(0);}console.log(JSON.stringify(process.argv.slice(1)))" %*\r\n`,
   );
   const specialArgs = ["acp", "--dir", "C:\\a b\\c&d", "100%PATH%ok", "!OS!", 'a"b', "x|y<z>", ""];
   const { stdout } = await execLaunch(bat, specialArgs, {
@@ -1134,6 +1340,25 @@ test("win32 integration: .cmd wrapper in spaced path round-trips special args an
     maxBuffer: 65536,
   });
   assert.deepEqual(JSON.parse(stdout.trim()), specialArgs);
+
+  const ver = await execLaunch(bat, ["--version"], { env: {}, timeout: 5000, maxBuffer: 8192 });
+  assert.equal(ver.stdout.trim(), "1.5.17");
+
+  // Timeout cleanup of .cmd wrapper tree
+  const hangBat = join(dir, "hang.cmd");
+  const pidFile = join(dir, "hang.pid");
+  writeFileSync(
+    hangBat,
+    `@echo off\r\n"${process.execPath}" -e "require('node:fs').writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setInterval(()=>{},1000)"\r\n`,
+  );
+  await assert.rejects(execLaunch(hangBat, [], { env: {}, timeout: 300, maxBuffer: 8192 }));
+  const { existsSync, readFileSync } = await import("node:fs");
+  if (existsSync(pidFile)) {
+    const childPid = Number(readFileSync(pidFile, "utf8").trim());
+    let alive = true;
+    try { process.kill(childPid, 0); } catch { alive = false; }
+    assert.equal(alive, false);
+  }
 });
 ```
 
@@ -1153,8 +1378,8 @@ import path from "node:path";
 import { execCommand } from "@getpaseo/plugin/server";
 import { stopProcessGroup } from "./process-group";
 
-const LAUNCHABLE_EXTS = new Set([".COM", ".EXE", ".BAT", ".CMD"]);
-const DEFAULT_PATHEXT = [".COM", ".EXE", ".BAT", ".CMD"];
+const DEFAULT_PATHEXT = [".com", ".exe", ".bat", ".cmd"];
+const LAUNCHABLE_EXTS = new Set(DEFAULT_PATHEXT);
 const HAS_LAUNCHABLE_EXT = /\.(?:com|exe|bat|cmd)$/i;
 const BATCH_EXT = /\.(?:cmd|bat)$/i;
 const WINDOWS_ABS_DIR = /^(?:[A-Za-z]:[\\/]|\\\\(?![.?])[^\\/]+[\\/][^\\/]+)/;
@@ -1260,8 +1485,8 @@ export function prepareLaunch(
   const rawExt = getEnv(env, "PATHEXT", platform) || DEFAULT_PATHEXT.join(";");
   const pathExts = rawExt
     .split(";")
-    .map((e) => e.trim())
-    .filter((e) => e.length > 0 && LAUNCHABLE_EXTS.has(e.toUpperCase()));
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => e.length > 0 && LAUNCHABLE_EXTS.has(e));
   const exts = pathExts.length > 0 ? pathExts : DEFAULT_PATHEXT;
 
   const probeWithPathExt = (
@@ -1552,31 +1777,36 @@ git commit -m "feat(win32): add platform launch resolver, env helpers, and execL
    test("slow consumption backpressures a large producer and preserves every frame", { timeout: process.platform === "win32" ? 30000 : 15000 }, async () => {
    ```
 
-4. Append Windows `.cmd` `createTransport` integration test (including CWD-hijack decoy verification) to `tests/platform.test.ts`:
+4. In `tests/platform.test.ts`, add `import { createTransport } from "../server/transport.ts";` to the top-of-file import block, and append the following Windows `.cmd` `createTransport` integration test (including process-tree cleanup on close and CWD-hijack decoy verification) to the end of `tests/platform.test.ts`:
    ```ts
-   import { createTransport } from "../server/transport.ts";
-
-   test("win32 integration: createTransport supports .cmd wrapper and never executes cwd decoy on ENOENT", { skip: process.platform !== "win32" }, async (t) => {
+   test("win32 integration: createTransport supports .cmd wrapper, reaps tree on close, and never executes cwd decoy on ENOENT", { skip: process.platform !== "win32" }, async (t) => {
      const dir = mkdtempSync(join(tmpdir(), "agy-tr-"));
      t.after(() => rmSync(dir, { recursive: true, force: true }));
      const bat = join(dir, "echo acp.cmd");
      writeFileSync(
        bat,
-       `@echo off\r\n"${process.execPath}" -e "require('node:readline').createInterface({input:process.stdin}).on('line',l=>{const m=JSON.parse(l);console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{ok:true}}))})" %*\r\n`,
+       `@echo off\r\n"${process.execPath}" -e "require('node:readline').createInterface({input:process.stdin}).on('line',l=>{const m=JSON.parse(l);console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{ok:true,pid:process.pid}}))});setInterval(()=>{},1000)" %*\r\n`,
      );
      const tr = createTransport(
        { command: bat, args: [], env: {} },
        { cwd: dir, env: {} },
        () => {},
      );
+     let childPid: number | undefined;
      try {
        const w = tr.stream.writable.getWriter();
        const r = tr.stream.readable.getReader();
        await w.write({ jsonrpc: "2.0", id: 7, method: "initialize", params: {} });
-       assert.deepEqual((await r.read()).value, { jsonrpc: "2.0", id: 7, result: { ok: true } });
+       const reply = (await r.read()).value as { jsonrpc: string; id: number; result: { ok: boolean; pid: number } };
+       assert.equal(reply.id, 7);
+       assert.equal(reply.result.ok, true);
+       childPid = reply.result.pid;
      } finally {
        await tr.close();
      }
+     let childAlive = true;
+     try { process.kill(childPid!, 0); } catch { childAlive = false; }
+     assert.equal(childAlive, false);
 
      // Decoy agy.cmd in untrusted cwd must NEVER be executed when bare command is missing from PATH
      writeFileSync(join(dir, "decoy-agy.cmd"), "@echo off\r\necho HIJACKED\r\n");
@@ -1602,49 +1832,87 @@ Expected: FAIL with `"当前进程管理实现仅支持 macOS / Linux。"` on Wi
 - [ ] **Step 3: Update `server/transport.ts` for cross-platform Windows support**
 
 Modify `server/transport.ts`:
-1. Import `mergeEnv, prepareLaunch, type PreparedLaunch` from `./platform`.
-2. Remove lines 61–62 (`if (process.platform === "win32") throw ...`).
-3. Validate `limits` as before, create `const watch = new Watch(limits);`, compute `const mergedEnv = mergeEnv(launch.env, context.env);`, and resolve via `prepareLaunch(launch.command, launch.args, mergedEnv, { cwd: context.cwd })` inside `try/catch`:
-   - On catch, extract `const message = error instanceof Error ? error.message : "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";`, call `onFailure(message)`, and return a pre-failed `OwnedTransport`:
-     ```ts
-     const err = new Error(message);
-     const stream: AcpStream = {
-       readable: new ReadableStream<AcpStreamMessage>({
-         start(c) { c.error(err); },
-       }),
-       writable: new WritableStream<AcpStreamMessage>({
-         write() { throw err; },
-       }),
-     };
-     return {
-       stream,
-       close: () => Promise.resolve(),
-       finished: Promise.resolve(),
-       pid: undefined,
-       watch,
-     };
-     ```
-4. Capture `const spawnedAt = Date.now();` immediately before `const child = spawn(prepared.command, prepared.args, { ...prepared.spawnOptions, cwd: context.cwd, env: mergedEnv, stdio: "pipe" });`.
-5. Track `let exitedAt: number | undefined;` (set inside `child.once("exit", ...)`) and `let drainDeferred = false;`.
-6. Define:
+1. Add `import { mergeEnv, prepareLaunch, type PreparedLaunch } from "./platform";` alongside the existing relative imports at the top of `server/transport.ts`.
+2. Replace lines 61–75 (removing the `win32` hard throw and relocating `const watch = new Watch(limits);` cleanly so it is declared once) with:
    ```ts
-   const rootExited = () =>
-     exitedAt !== undefined ||
-     child.exitCode !== null ||
-     child.signalCode !== null;
-   const isPipeOpen = (
-     s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
-   ) => !s.readableEnded && !s.destroyed;
-   const hasOpenPipes = () => isPipeOpen(child.stdout) || isPipeOpen(child.stderr);
-   const stopOwned = () =>
-     (groupClosing ??= stopProcessGroup(child.pid, undefined, {
-       spawnedAt,
-       rootExited,
-       rootExitedAt: () => exitedAt,
-       hasOpenPipes,
-     }));
+     for (const [key, value] of Object.entries(limits)) {
+       if (key === "quietDiag" && value === undefined) continue;
+       if (value === undefined || !Number.isFinite(value) || value <= 0)
+         throw new Error("Watch 时间限制必须是正数。");
+     }
+     const watch = new Watch(limits);
+     const mergedEnv = mergeEnv(launch.env, context.env);
+     let prepared: PreparedLaunch;
+     try {
+       prepared = prepareLaunch(launch.command, launch.args, mergedEnv, {
+         cwd: context.cwd,
+       });
+     } catch (error) {
+       const message =
+         error instanceof Error
+           ? error.message
+           : "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";
+       onFailure(message);
+       const err = new Error(message);
+       const stream: AcpStream = {
+         readable: new ReadableStream<AcpStreamMessage>({
+           start(c) {
+             c.error(err);
+           },
+         }),
+         writable: new WritableStream<AcpStreamMessage>({
+           write() {
+             throw err;
+           },
+         }),
+       };
+       return {
+         stream,
+         close: () => Promise.resolve(),
+         finished: Promise.resolve(),
+         pid: undefined,
+         watch,
+       };
+     }
+     const spawnedAt = Date.now();
+     const child = spawn(prepared.command, prepared.args, {
+       ...prepared.spawnOptions,
+       cwd: context.cwd,
+       env: mergedEnv,
+       stdio: "pipe",
+     });
    ```
-7. In `close()`: after `rejectPendingWrite?.(); child.stdin.destroy(); watch.activity.clear();`, add the Windows-only paused-stdout resume and 50ms clean-exit pipe settle before `await stopOwned()`:
+3. Replace line 99 (`const stopOwned = () => (groupClosing ??= stopProcessGroup(child.pid));`) with:
+   ```ts
+     let exitedAt: number | undefined;
+     let drainDeferred = false;
+     const rootExited = () =>
+       exitedAt !== undefined ||
+       child.exitCode !== null ||
+       child.signalCode !== null;
+     const isPipeOpen = (
+       s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
+     ) => !s.readableEnded && !s.destroyed;
+     const hasOpenPipes = () => isPipeOpen(child.stdout) || isPipeOpen(child.stderr);
+     const stopOwned = () =>
+       (groupClosing ??= stopProcessGroup(child.pid, undefined, {
+         spawnedAt,
+         rootExited,
+         rootExitedAt: () => exitedAt,
+         hasOpenPipes,
+       }));
+   ```
+4. Replace lines 349–354 (`child.once("exit", ...)`) to record `exitedAt`:
+   ```ts
+     child.once("exit", (code, signal) => {
+       exitedAt = Date.now();
+       exitInfo = { code, signal };
+       exited();
+       if (child.stdout.readableEnded) void endOutput();
+       else drainThenClose();
+     });
+   ```
+5. In `close()` (right after `rejectPendingWrite?.(); child.stdin.destroy(); watch.activity.clear();`), add the Windows-only paused-stdout resume and 50ms clean-exit pipe settle before `await stopOwned()`:
    ```ts
    if (process.platform === "win32") {
      if (child.stdout.isPaused()) child.stdout.resume();
@@ -1675,7 +1943,7 @@ Modify `server/transport.ts`:
      }
    }
    ```
-8. Update `drainThenClose()`:
+6. Update `drainThenClose()`:
    ```ts
    const drainThenClose = () => {
      if (closed || exitTimer) return;
@@ -1709,7 +1977,7 @@ Modify `server/transport.ts`:
      exitTimer.unref();
    };
    ```
-9. In `stream.readable.pull()` right after `child.stdout.resume();`:
+7. In `stream.readable.pull()` right after `child.stdout.resume();`:
    ```ts
    if (process.platform === "win32" && drainDeferred) {
      drainDeferred = false;
@@ -1743,15 +2011,165 @@ git commit -m "feat(win32): enable Windows transport with backpressure deferral 
   - `normalizeSessionCwd(cwd: string, fs?: { lstat: StatPath; stat: StatPath }, platform?: NodeJS.Platform): string`
   - `normalizeSessionCwds(sessions: readonly ProviderSessionSummary[], normalize?: (cwd: string) => string): ProviderSessionSummary[]`
 
-- [ ] **Step 1: Update `tests/session-cwd.test.ts` with cross-platform Windows & POSIX cases**
+- [ ] **Step 1: Update `tests/session-cwd.test.ts` with exact cross-platform Windows & POSIX cases**
 
-Modify `tests/session-cwd.test.ts`:
-1. Line 25 & line 100: replace `"a+b #?%&"` with `process.platform === "win32" ? "a+b #%&" : "a+b #?%&"`.
-2. Lines 69–87 (`symlinkSync`): pass `process.platform === "win32" ? "junction" : undefined` as the 3rd argument to `symlinkSync`, catching `EPERM` on `win32` via `t.skip("junction creation not permitted")`.
-3. Lines 89–96: test `"file:/"`, `"file:///"`, `"file://localhost/"`, `"FILE://LOCALHOST/"` with explicit `platform: "linux"` asserting `"/"`, AND test `platform: "win32"` asserting they remain unchanged (drive-less URLs), plus `"file:///C:/a%20b"` / `"file://localhost/C:/a%20b"` / `"FILE:/C:/%E4%B8%AD%E6%96%87"` converting to `"C:\\a b"` / `"C:\\中文"`.
-4. Line 120: split `"C:\\a%20b"` out of the platform-neutral loop and assert it is unchanged on `platform: "linux"`, while drive-relative/drive-less/device/NT/percent-SMB paths (`"C:a%20b"`, `"/a%20b"`, `"\\a%20b"`, `"\\\\.\\pipe\\a%20b"`, `"\\\\?\\C:\\a%20b"`, `"\\\\??\\C:\\a%20b"`, `"\\\\host%20a\\share\\b"`) are unchanged without stat on `platform: "win32"`.
-5. Lines 131–136: add Windows backslash traversal assertions (`C:\\tmp\\${name}\\child`) on `platform: "win32"`.
-6. Lines 138–183 (`EACCES`/`EPERM`/`EIO`/`ENOTDIR`, explicit `ENOENT`, `lstat`/`stat` probe): run each assertion against BOTH `["linux", "/fixture/space%20name", "/fixture/space name"]` AND `["win32", "C:\\fixture\\space%20name", "C:\\fixture\\space name"]` (and `"\\\\server\\share\\a%20b"` → `"\\\\server\\share\\a b"` on `win32`).
+Apply these exact edits to `tests/session-cwd.test.ts`:
+
+1. Lines 25 and 100 (NTFS forbids `?` in real directory names):
+   ```ts
+   const specialDir = process.platform === "win32" ? "a+b #%&" : "a+b #?%&";
+   // Line 25:
+   for (const name of ["中文项目", "space name", "café 🚀", specialDir, "中文/嵌套 项目"]) {
+   // Line 100:
+   for (const name of ["中文项目", "space name", specialDir, "literal%20name"]) {
+   ```
+
+2. Lines 69–87 (Windows `"junction"` symlink with `EPERM` skip + `return`):
+   ```ts
+   const linkType = process.platform === "win32" ? "junction" : undefined;
+   test("does not canonicalize existing symlinks", (t) => {
+     const { root, dir } = fixture(t);
+     const actual = dir("target");
+     const literalLink = join(root, "literal%20link");
+     try {
+       symlinkSync(actual, literalLink, linkType);
+     } catch (error) {
+       if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+         t.skip("junction creation not permitted");
+         return;
+       }
+       throw error;
+     }
+     dir("literal link");
+     assert.equal(normalizeSessionCwd(literalLink), literalLink);
+     const decodedLink = join(root, "decoded link");
+     symlinkSync(actual, decodedLink, linkType);
+     assert.equal(normalizeSessionCwd(join(root, "decoded%20link")), decodedLink);
+   });
+
+   test("preserves dangling literal symlinks instead of selecting another directory", (t) => {
+     const { root, dir } = fixture(t);
+     const original = join(root, "literal%20link");
+     try {
+       symlinkSync(join(root, "missing-target"), original, linkType);
+     } catch (error) {
+       if (process.platform === "win32" && (error as NodeJS.ErrnoException).code === "EPERM") {
+         t.skip("junction creation not permitted");
+         return;
+       }
+       throw error;
+     }
+     dir("literal link");
+     assert.equal(normalizeSessionCwd(original), original);
+   });
+   ```
+
+3. Lines 89–96 and 113–136 (update `unchangedWithoutStat` to accept `platform`, split POSIX vs Windows `file:` URLs, UNC/device/NT guards, and backslash traversal):
+   ```ts
+   test("preserves pathless file URLs and converts explicit root/drive URLs per platform", () => {
+     for (const url of ["file://", "file://localhost", "FILE://", "FILE://LOCALHOST"]) {
+       unchangedWithoutStat(url, "linux");
+       unchangedWithoutStat(url, "win32");
+     }
+     for (const url of ["file:/", "file:///", "file://localhost/", "FILE://LOCALHOST/"]) {
+       assert.equal(normalizeSessionCwd(url, undefined, "linux"), "/");
+       unchangedWithoutStat(url, "win32");
+     }
+     assert.equal(normalizeSessionCwd("file:///C:/a%20b", undefined, "win32"), "C:\\a b");
+     assert.equal(normalizeSessionCwd("file://localhost/C:/a%20b", undefined, "win32"), "C:\\a b");
+     assert.equal(normalizeSessionCwd("FILE:/C:/%E4%B8%AD%E6%96%87", undefined, "win32"), "C:\\中文");
+   });
+
+   // Update unchangedWithoutStat signature (line 113):
+   function unchangedWithoutStat(input: string, platform?: NodeJS.Platform) {
+     let calls = 0;
+     assert.equal(
+       normalizeSessionCwd(input, filesystem(() => { calls++; return noStat(); }), platform),
+       input,
+     );
+     assert.equal(calls, 0);
+   }
+
+   test("leaves relative paths, other schemes and plain paths untouched", () => {
+     for (const p of ["", "relative%20dir", "./%E4%B8%AD", "../space%20name", "~/space%20name", "https://example.test/a%20b", "/plain/中文/./dir", "/plain/a+b"]) {
+       unchangedWithoutStat(p, "linux");
+       unchangedWithoutStat(p, "win32");
+     }
+     unchangedWithoutStat("C:\\a%20b", "linux");
+     for (const p of ["C:a%20b", "/a%20b", "\\a%20b", "\\\\.\\pipe\\a%20b", "\\\\?\\C:\\a%20b", "\\\\??\\C:\\a%20b", "\\\\host%20a\\share\\b"]) {
+       unchangedWithoutStat(p, "win32");
+     }
+   });
+
+   test("never decodes separators, NULs or dot-segment traversal", () => {
+     for (const name of ["a%2Fb", "a%2fb", "a%5Cb", "a%5cb", "a%00b", "a\0b", "%2e", "%2E%2e", ".%2e", "%2e."]) {
+       unchangedWithoutStat(`/tmp/${name}/child`, "linux");
+       unchangedWithoutStat(`file:///tmp/${name}/child`, "linux");
+       unchangedWithoutStat(`C:\\tmp\\${name}\\child`, "win32");
+       unchangedWithoutStat(`file:///C:/tmp/${name}/child`, "win32");
+     }
+   });
+   ```
+
+4. Lines 138–183 (test both `linux` and `win32`, including forward-slash `C:/a%20b` and strict UNC `\\server\share\a%20b`):
+   ```ts
+   for (const [platform, input, expected] of [
+     ["linux", "/fixture/space%20name", "/fixture/space name"],
+     ["win32", "C:\\fixture\\space%20name", "C:\\fixture\\space name"],
+   ] as const) {
+     for (const code of ["EACCES", "EPERM", "EIO", "ENOTDIR"]) {
+       test(`preserves original path on ${code} (${platform}), without probing decoded path`, () => {
+         const calls: string[] = [];
+         assert.equal(normalizeSessionCwd(input, filesystem((p) => {
+           calls.push(p);
+           throw Object.assign(new Error("fixture"), { code });
+         }), platform), input);
+         assert.deepEqual(calls, [input]);
+       });
+     }
+
+     test(`candidate stat errors are contained and explicit ENOENT is required (${platform})`, () => {
+       for (const error of [
+         Object.assign(new Error("fixture"), { code: "EACCES" }),
+         new Error("unknown"),
+         null,
+         undefined,
+       ]) {
+         const calls: string[] = [];
+         assert.equal(normalizeSessionCwd(input, filesystem((p) => {
+           calls.push(p);
+           if (p === input) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+           throw error;
+         }), platform), input);
+         assert.deepEqual(calls, [input, expected]);
+         assert.equal(normalizeSessionCwd(input, filesystem(() => { throw error; }), platform), input);
+       }
+     });
+   }
+
+   for (const [platform, input, expected] of [
+     ["linux", "/fixture/a%20b", "/fixture/a b"],
+     ["win32", "C:\\fixture\\a%20b", "C:\\fixture\\a b"],
+     ["win32", "C:/fixture/a%20b", "C:/fixture/a b"],
+     ["win32", "\\\\server\\share\\a%20b", "\\\\server\\share\\a b"],
+   ] as const) {
+     test(`probes literal with lstat and decoded with stat (${platform}: ${input})`, () => {
+       const calls: string[] = [];
+       const fs = {
+         lstat(p: string) {
+           calls.push(`lstat:${p}`);
+           throw Object.assign(new Error("missing"), { code: "ENOENT" });
+         },
+         stat(p: string) {
+           calls.push(`stat:${p}`);
+           return { isDirectory: () => true };
+         },
+       };
+       assert.equal(normalizeSessionCwd(input, fs, platform), expected);
+       assert.deepEqual(calls, [`lstat:${input}`, `stat:${expected}`]);
+     });
+   }
+   ```
 
 - [ ] **Step 2: Run `tests/session-cwd.test.ts` to verify new Windows assertions fail**
 
@@ -1893,10 +2311,8 @@ git commit -m "feat(win32): harden session-cwd normalization for Windows paths a
 
 - [ ] **Step 1: Add failing Windows tests in `tests/usage-hardening.test.ts` and adapt `provider`/`lifecycle`/`status-usage` tests**
 
-1. Append Windows `accountKey` / `USERPROFILE` tests to `tests/usage-hardening.test.ts`:
+1. In `tests/usage-hardening.test.ts`, update line 3 from `import { Usage } from "../server/usage.ts";` to `import { Usage, accountKey } from "../server/usage.ts";`, then append the following test to the end of the file:
    ```ts
-   import { Usage, accountKey } from "../server/usage.ts";
-
    test("accountKey normalizes Windows USERPROFILE, case-insensitive keys, and path casing", () => {
      assert.equal(
        accountKey({ UserProfile: "C:\\Users\\Alice" }, "win32"),
