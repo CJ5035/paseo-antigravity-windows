@@ -215,6 +215,8 @@ export function createTransport(
           recordFailure(error);
           hint(error);
         }
+      } catch {
+        /* cleanup errors must not prevent stream destruction */
       } finally {
         child.stdin.destroy();
         child.stdout.destroy();
@@ -226,7 +228,7 @@ export function createTransport(
     recordFailure(message);
     closed = true;
     controller.error(new Error(message));
-    void close();
+    void close().catch(() => {});
   };
   const deliver = (frame: AcpStreamMessage) => {
     watch.observe("in", frame, Date.now());
@@ -276,7 +278,7 @@ export function createTransport(
           `Antigravity CLI 已关闭输出或退出${detail}。请刷新会话后继续；未重发消息。`,
         );
         // close() preserves queued replies; error() would discard them.
-        void close();
+        void close().catch(() => {});
       } catch (e) {
         fail(e instanceof Error ? e.message : "ACP 尾帧错误。");
       }
@@ -302,13 +304,15 @@ export function createTransport(
           return;
         }
       }
-      void stopOwned().then((error) => {
-        if (error) {
-          recordFailure(error);
-          hint(error);
-          void close();
-        }
-      });
+      void stopOwned()
+        .then((error) => {
+          if (error) {
+            recordFailure(error);
+            hint(error);
+            void close().catch(() => {});
+          }
+        })
+        .catch(() => {});
     }, 1000);
     exitTimer.unref();
   };

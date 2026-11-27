@@ -26,6 +26,7 @@ test("mergeEnv and getEnv are case-insensitive on win32 and case-sensitive on po
     { Path: "A", PATH: "B" },
   );
   assert.equal(getEnv({ UserProfile: "C:\\a" }, "USERPROFILE", "win32"), "C:\\a");
+  assert.equal(getEnv({ PATH: undefined, Path: "C:\\bin" }, "PATH", "win32"), "C:\\bin");
   assert.equal(getEnv({ UserProfile: "C:\\a" }, "USERPROFILE", "linux"), undefined);
 });
 
@@ -193,7 +194,7 @@ test("escapeCmdArg handles empty string, trailing backslashes, spaces, quotes, a
   assert.ok(escaped.includes("^^^^"));
 });
 
-test("execLaunch decodes split UTF-8 stdout and rejects on abort, exit error, ENOENT, and maxBuffer", async () => {
+test("execLaunch decodes split UTF-8 stdout and rejects on abort, ENOENT, and maxBuffer", async () => {
   const utf8 = await execLaunch(
     process.execPath,
     ["-e", "const b=Buffer.from('中文🚀');process.stdout.write(b.subarray(0,2));setTimeout(()=>process.stdout.write(b.subarray(2)),10);"],
@@ -345,12 +346,19 @@ test("win32 integration: createTransport supports .cmd wrapper, reaps tree on cl
     assert.equal(reply.id, 7);
     assert.equal(reply.result.ok, true);
     childPid = reply.result.pid;
-  } finally {
     await tr.close();
+    let childAlive = true;
+    try { process.kill(childPid, 0); } catch { childAlive = false; }
+    assert.equal(childAlive, false);
+  } finally {
+    try {
+      await tr.close();
+    } finally {
+      if (childPid !== undefined) {
+        try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    }
   }
-  let childAlive = true;
-  try { process.kill(childPid!, 0); } catch { childAlive = false; }
-  assert.equal(childAlive, false);
 
   // Decoy agy.cmd in untrusted cwd must NEVER be executed when bare command is missing from PATH
   writeFileSync(join(dir, "decoy-agy.cmd"), "@echo off\r\necho HIJACKED\r\n");

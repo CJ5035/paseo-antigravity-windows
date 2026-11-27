@@ -308,32 +308,37 @@ function runTaskkill(
   const args = ["/T", "/F", ...pids.flatMap((p) => ["/PID", String(p)])];
   return new Promise((resolve) => {
     let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (res: "ok" | "not_found" | "denied") => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(res);
     };
-    const child = spawn(exe, args, {
-      env: process.env,
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
+    try {
+      const child = spawn(exe, args, {
+        env: process.env,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+        finish("denied");
+      }, timeoutMs);
+      timer.unref();
+      child.once("error", () => finish("denied"));
+      child.once("exit", (code) => {
+        if (code === 0) finish("ok");
+        else if (code === 128) finish("not_found");
+        else finish("denied");
+      });
+    } catch {
       finish("denied");
-    }, timeoutMs);
-    timer.unref();
-    child.once("error", () => finish("denied"));
-    child.once("exit", (code) => {
-      if (code === 0) finish("ok");
-      else if (code === 128) finish("not_found");
-      else finish("denied");
-    });
+    }
   });
 }
 
@@ -351,78 +356,83 @@ function listWindowsProcesses(
     let settled = false;
     let totalBytes = 0;
     const chunks: Buffer[] = [];
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const finish = (rows: readonly WindowsProcessInfo[] | undefined) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       resolve(rows);
     };
-    const child = spawn(
-      ps,
-      ["-NoProfile", "-NonInteractive", "-Command", script],
-      {
-        env: process.env,
-        stdio: ["ignore", "pipe", "ignore"],
-        windowsHide: true,
-      },
-    );
-    const abort = () => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        /* ignore */
-      }
-      child.stdout.destroy();
-      finish(undefined);
-    };
-    const timer = setTimeout(abort, timeoutMs);
-    timer.unref();
-    child.once("error", () => finish(undefined));
-    child.stdout.on("data", (chunk: Buffer) => {
-      if (settled) return;
-      totalBytes += chunk.byteLength;
-      if (totalBytes > CIM_MAX_BUFFER) {
-        abort();
-        return;
-      }
-      chunks.push(chunk);
-    });
-    child.once("close", (code) => {
-      if (settled || code !== 0) {
+    try {
+      const child = spawn(
+        ps,
+        ["-NoProfile", "-NonInteractive", "-Command", script],
+        {
+          env: process.env,
+          stdio: ["ignore", "pipe", "ignore"],
+          windowsHide: true,
+        },
+      );
+      const abort = () => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          /* ignore */
+        }
+        child.stdout.destroy();
         finish(undefined);
-        return;
-      }
-      try {
-        const raw = Buffer.concat(chunks).toString("utf8").trim();
-        if (!raw) {
+      };
+      timer = setTimeout(abort, timeoutMs);
+      timer.unref();
+      child.once("error", () => finish(undefined));
+      child.stdout.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        totalBytes += chunk.byteLength;
+        if (totalBytes > CIM_MAX_BUFFER) {
+          abort();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      child.once("close", (code) => {
+        if (settled || code !== 0) {
           finish(undefined);
           return;
         }
-        const parsed: unknown = JSON.parse(raw);
-        const list = Array.isArray(parsed) ? parsed : [parsed];
-        const rows: WindowsProcessInfo[] = [];
-        for (const item of list) {
-          if (!item || typeof item !== "object") continue;
-          const rec = item as Record<string, unknown>;
-          const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : NaN;
-          const parentPid =
-            typeof rec.ParentProcessId === "number" ? rec.ParentProcessId : NaN;
-          const createdAtMs = parseWindowsCreationDate(rec.CreationDate);
-          if (
-            Number.isInteger(pid) &&
-            pid > 0 &&
-            Number.isInteger(parentPid) &&
-            parentPid >= 0 &&
-            createdAtMs !== undefined
-          ) {
-            rows.push({ pid, parentPid, createdAtMs });
+        try {
+          const raw = Buffer.concat(chunks).toString("utf8").trim();
+          if (!raw) {
+            finish(undefined);
+            return;
           }
+          const parsed: unknown = JSON.parse(raw);
+          const list = Array.isArray(parsed) ? parsed : [parsed];
+          const rows: WindowsProcessInfo[] = [];
+          for (const item of list) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            const pid = typeof rec.ProcessId === "number" ? rec.ProcessId : NaN;
+            const parentPid =
+              typeof rec.ParentProcessId === "number" ? rec.ParentProcessId : NaN;
+            const createdAtMs = parseWindowsCreationDate(rec.CreationDate);
+            if (
+              Number.isInteger(pid) &&
+              pid > 0 &&
+              Number.isInteger(parentPid) &&
+              parentPid >= 0 &&
+              createdAtMs !== undefined
+            ) {
+              rows.push({ pid, parentPid, createdAtMs });
+            }
+          }
+          finish(rows);
+        } catch {
+          finish(undefined);
         }
-        finish(rows);
-      } catch {
-        finish(undefined);
-      }
-    });
+      });
+    } catch {
+      finish(undefined);
+    }
   });
 }
 

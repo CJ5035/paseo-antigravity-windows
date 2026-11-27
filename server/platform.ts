@@ -17,11 +17,15 @@ export function getEnv(
   name: string,
   platform: NodeJS.Platform = process.platform,
 ): string | undefined {
-  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
-  if (platform !== "win32") return undefined;
+  if (platform !== "win32") {
+    return Object.prototype.hasOwnProperty.call(env, name) ? env[name] : undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(env, name) && env[name] !== undefined) {
+    return env[name];
+  }
   const lower = name.toLowerCase();
   for (const [k, v] of Object.entries(env)) {
-    if (k.toLowerCase() === lower) return v;
+    if (k.toLowerCase() === lower && v !== undefined) return v;
   }
   return undefined;
 }
@@ -253,6 +257,14 @@ export async function execLaunch(
       if (settled || aborting) return;
       aborting = true;
       cleanupListeners();
+      const finishAbort = () => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        if (!settled) {
+          settled = true;
+          reject(error);
+        }
+      };
       void stopProcessGroup(child.pid, 0, {
         spawnedAt,
         rootExited: () =>
@@ -261,14 +273,7 @@ export async function execLaunch(
           child.signalCode !== null,
         rootExitedAt: () => exitedAt,
         hasOpenPipes,
-      }).finally(() => {
-        child.stdout.destroy();
-        child.stderr.destroy();
-        if (!settled) {
-          settled = true;
-          reject(error);
-        }
-      });
+      }).then(finishAbort, finishAbort);
     };
 
     const onSignalAbort = () => abortRun(makeAbortError());
