@@ -52,21 +52,27 @@ export function normalizeSessionCwd(
     }
   }
 
-  if (!isSafeAbsolutePath(cwd, platform) || !cwd.includes("%")) return cwd;
+  // agy on Windows can emit URL-pathname cwds like "/C:/Users/.../%E4%B8%AD%E6%96%87".
+  const candidate =
+    platform === "win32" && /^\/[A-Za-z]:\//.test(cwd) && !cwd.includes("\\")
+      ? cwd.slice(1).replace(/\//g, "\\")
+      : cwd;
+  if (!isSafeAbsolutePath(candidate, platform)) return cwd;
+  if (!candidate.includes("%")) return candidate;
   let decoded: string;
   try {
-    decoded = decodeURIComponent(cwd);
+    decoded = decodeURIComponent(candidate);
   } catch {
     return cwd;
   }
-  if (decoded === cwd) return cwd;
+  if (decoded === candidate) return candidate;
 
   // At most two synchronous probes per candidate preserve SDK event ordering,
   // not a time bound on slow mounts. Existing entries (including dangling
   // symlinks) win. Only ENOENT permits guessing; other errors are not absence.
   try {
-    fs.lstat(cwd);
-    return cwd;
+    fs.lstat(candidate);
+    return candidate;
   } catch (error) {
     if ((error as NodeJS.ErrnoException | null)?.code !== "ENOENT") return cwd;
   }

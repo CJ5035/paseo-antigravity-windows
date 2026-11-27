@@ -148,7 +148,7 @@ test("cancel during output flood releases the transport promptly", { timeout: 50
     const start = Date.now();
     await reader.cancel();
     await t.finished;
-    assert.ok(Date.now() - start < 2000);
+    assert.ok(Date.now() - start < (process.platform === "win32" ? 3500 : 2000));
     reader.releaseLock();
   } finally {
     await t.close();

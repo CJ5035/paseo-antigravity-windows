@@ -171,8 +171,55 @@ test("never decodes separators, NULs or dot-segment traversal", () => {
     unchangedWithoutStat(`/tmp/${name}/child`, "linux");
     unchangedWithoutStat(`file:///tmp/${name}/child`, "linux");
     unchangedWithoutStat(`C:\\tmp\\${name}\\child`, "win32");
+    unchangedWithoutStat(`/C:/tmp/${name}/child`, "win32");
     unchangedWithoutStat(`file:///C:/tmp/${name}/child`, "win32");
   }
+});
+
+test("normalizes Windows URL-pathname cwds emitted by agy.exe (/C:/...)", () => {
+  // Plain ASCII /C:/... converts without stat on win32, untouched on linux
+  assert.equal(
+    normalizeSessionCwd("/C:/Users/me/project", filesystem(() => noStat()), "win32"),
+    "C:\\Users\\me\\project",
+  );
+  unchangedWithoutStat("/C:/Users/me/project", "linux");
+
+  // Malformed encoding or backslash inside /C:/... stays untouched without stat
+  for (const p of ["/C:/tmp/%ZZ", "/C:/tmp/%E4%B8", "/C:/tmp/a\\b"]) {
+    unchangedWithoutStat(p, "win32");
+  }
+
+  // Encoded non-ASCII/space /C:/... probes literal Windows path first, then decoded Windows path
+  const calls: string[] = [];
+  const fs = {
+    lstat(p: string) {
+      calls.push(`lstat:${p}`);
+      throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    },
+    stat(p: string) {
+      calls.push(`stat:${p}`);
+      return { isDirectory: () => true };
+    },
+  };
+  assert.equal(
+    normalizeSessionCwd("/C:/Users/me/%E4%B8%AD%E6%96%87%20%E7%A9%BA%E6%A0%BC", fs, "win32"),
+    "C:\\Users\\me\\中文 空格",
+  );
+  assert.deepEqual(calls, [
+    "lstat:C:\\Users\\me\\%E4%B8%AD%E6%96%87%20%E7%A9%BA%E6%A0%BC",
+    "stat:C:\\Users\\me\\中文 空格",
+  ]);
+
+  // Existing literal percent directory wins over decoded directory
+  const literalCalls: string[] = [];
+  assert.equal(
+    normalizeSessionCwd("/C:/Users/me/literal%20name", filesystem((p) => {
+      literalCalls.push(p);
+      return { isDirectory: () => true };
+    }), "win32"),
+    "C:\\Users\\me\\literal%20name",
+  );
+  assert.deepEqual(literalCalls, ["C:\\Users\\me\\literal%20name"]);
 });
 
 for (const [platform, input, expected] of [
