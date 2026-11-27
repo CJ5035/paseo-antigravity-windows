@@ -234,7 +234,7 @@ for (const [text, reason] of [
   ["bad", "非 ACP"],
   ["deferred-bad", "非 ACP"],
   ["exit-17", "退出码 17"],
-  ["signal-term", "SIGTERM"],
+  ["signal-term", process.platform === "win32" ? "退出码 1" : "SIGTERM"],
 ] as const) {
   test(
     `SDK delivers specific runtime and turn failure: ${text}`,

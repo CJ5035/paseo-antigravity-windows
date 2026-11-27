@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { homedir } from "node:os";
-import { execCommand } from "@getpaseo/plugin/server";
+import { execLaunch, getEnv } from "./platform";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
 import type {
   ProviderRegistration,
@@ -40,7 +40,7 @@ export function provider(
         if (!launch?.resolved) return { status: "not_installed" };
         const prefix = launch.args.indexOf("acp");
         try {
-          const { stdout } = await execCommand(
+          const { stdout } = await execLaunch(
             launch.command,
             [...(prefix < 0 ? launch.args : launch.args.slice(0, prefix)), "--version"],
             { env: launch.env, signal, timeout: 10000, maxBuffer: 8192 },
@@ -61,7 +61,7 @@ export function provider(
       if (!launch)
         return { available: false, diagnostic: "未找到官方 agy CLI。" };
       const ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].find(
-        (key) => launch.env[key],
+        (key) => getEnv(launch.env, key),
       );
       const signIn = ssh
         ? `SSH 环境（${ssh}）：CLI 的登录来源可能与本机终端不同。`

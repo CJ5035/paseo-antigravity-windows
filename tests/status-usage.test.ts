@@ -29,14 +29,18 @@ test("status retains safe login diagnostic without printing authorization URL", 
   );
 });
 test("status uses one cold-start budget for version and handshake", async () => {
-  const result = await provider({ statusTimeoutMs: 1000 }).status!({
+  const result = await provider({
+    statusTimeoutMs: process.platform === "win32" ? 2000 : 1000,
+  }).status!({
     launch: launch("slow-init"),
   });
   assert.equal(result.available, true);
 });
 test("status timeout remains bounded and reports the failed phase", async () => {
   const at = Date.now();
-  const result = await provider({ statusTimeoutMs: 150 }).status!({
+  const result = await provider({
+    statusTimeoutMs: process.platform === "win32" ? 500 : 150,
+  }).status!({
     launch: launch("init-hang"),
   });
   assert.equal(result.available, false);

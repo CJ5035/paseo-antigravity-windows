@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { tmpdir } from "node:os";
 import { provider } from "../server/provider.ts";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 
@@ -65,7 +66,7 @@ test(
         check();
       });
     const config = {
-      cwd: "/tmp",
+      cwd: tmpdir(),
       env: { FIXTURE_SESSION_VALUE: "session-preserved" },
       mcpServers: {},
       settings: {},

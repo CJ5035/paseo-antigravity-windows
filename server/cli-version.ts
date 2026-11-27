@@ -1,4 +1,4 @@
-import { execCommand } from "@getpaseo/plugin/server";
+import { execLaunch } from "./platform";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 
 export function cliVersion(stdout: string): string | undefined {
@@ -11,7 +11,7 @@ export async function checkCliVersion(launch: ProviderLaunch, timeout = 10000): 
   if (prefix < 0) throw new Error("启动参数必须包含 acp。");
   let stdout: string;
   try {
-    ({ stdout } = await execCommand(launch.command,
+    ({ stdout } = await execLaunch(launch.command,
       [...launch.args.slice(0, prefix), "--version"],
       {env: launch.env, timeout, maxBuffer:8192}));
   } catch {

@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import path from "node:path";
 import { z } from "zod";
-import { execCommand } from "@getpaseo/plugin/server";
+import { execLaunch, getEnv, mergeEnv } from "./platform";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import {
   hashAccountKey,
@@ -54,13 +54,22 @@ function resetTime(value: string | null | undefined): string | null {
   return Number.isFinite(timestamp) && timestamp > 0 ? value! : null;
 }
 
-function accountKey(env: ProviderLaunch["env"]): string {
-  return hashAccountKey(
-    path.resolve(
-      env.ANTIGRAVITY_HOME ??
-        path.join(env.HOME ?? homedir(), ".gemini", "antigravity-cli"),
-    ),
+export function accountKey(
+  env: ProviderLaunch["env"],
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  const antigravityHome = getEnv(env, "ANTIGRAVITY_HOME", platform);
+  const home =
+    platform === "win32"
+      ? (getEnv(env, "USERPROFILE", platform) ??
+        getEnv(env, "HOME", platform) ??
+        homedir())
+      : (env.HOME ?? homedir());
+  const resolved = p.resolve(
+    antigravityHome ?? p.join(home, ".gemini", "antigravity-cli"),
   );
+  return hashAccountKey(platform === "win32" ? resolved.toLowerCase() : resolved);
 }
 
 function formatWindowLabel(name: string, window: string): string {
@@ -113,9 +122,13 @@ export class Usage {
         if (scope.kind === "session" && scope.provider !== "better-paseo-antigravity")
           return [];
         if (!scope.launch) return [];
-        const launch = { ...scope.launch, env: {
-          ...scope.launch.env, ...(scope.kind === "session" ? scope.env : {}),
-        } };
+        const launch = {
+          ...scope.launch,
+          env: mergeEnv(
+            scope.launch.env,
+            scope.kind === "session" ? scope.env : {},
+          ),
+        };
         const directories = directoryArgs(launch.args);
         const key = directories.length
           ? hashAccountKey(JSON.stringify([accountKey(launch.env), directories]))
@@ -137,7 +150,7 @@ export class Usage {
           throw new Error("Usage queries with custom ACP data directories are not supported; no default account was queried.");
         let result;
         try {
-          result = await execCommand(
+          result = await execLaunch(
             launch.command,
             [
               ...launch.args.slice(0, acpIndex),

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Usage } from "../server/usage.ts";
+import { Usage, accountKey } from "../server/usage.ts";
 import { provider } from "../server/provider.ts";
 import { cliVersion } from "../server/cli-version.ts";
 
@@ -75,3 +75,22 @@ test("installation failure and cancellation have safe diagnostics", async () => 
 for (const [text,version] of [["v1.5.16","1.5.16"],["agy v1.5.16 (build)","1.5.16"],
   ["1.5.15","1.5.15"],["1.5.16.2",undefined],["word1.5.16",undefined],["unknown",undefined]])
   test(`shared version parsing: ${text}`,()=>assert.equal(cliVersion(text!),version));
+
+test("accountKey normalizes Windows USERPROFILE, case-insensitive keys, and path casing", () => {
+  assert.equal(
+    accountKey({ UserProfile: "C:\\Users\\Alice" }, "win32"),
+    accountKey({ USERPROFILE: "c:\\users\\alice" }, "win32"),
+  );
+  assert.notEqual(
+    accountKey({ USERPROFILE: "C:\\Users\\Alice" }, "win32"),
+    accountKey({ USERPROFILE: "C:\\Users\\Bob" }, "win32"),
+  );
+  assert.equal(
+    accountKey({ HOME: "C:\\Users\\Alice" }, "win32"),
+    accountKey({ USERPROFILE: "C:\\Users\\Alice" }, "win32"),
+  );
+  assert.notEqual(
+    accountKey({ HOME: "/tmp/global-home" }, "linux"),
+    accountKey({ HOME: "/tmp/session-home" }, "linux"),
+  );
+});
