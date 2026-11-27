@@ -2,7 +2,8 @@
 // Leaves that synthetic native history entry, but removes its temporary directory.
 // Never prints session IDs, historical summaries, transcripts, or raw CLI errors.
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, realpath, rm } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runAcpProvider } from "@getpaseo/plugin/server/acp";
@@ -63,8 +64,8 @@ const transports = new Set<OwnedTransport>();
 let phase = "prepare";
 try {
   await mkdir(join(root, "中文 空格"));
-  // Avoid /var vs /private/var aliases on macOS obscuring the encoding check.
-  const cwd = await realpath(join(root, "中文 空格"));
+  // Avoid /var vs /private/var aliases on macOS and 8.3 short paths on Windows obscuring the encoding check.
+  const cwd = realpathSync.native(join(root, "中文 空格"));
   const launch: ProviderLaunch = {
     command: process.env.AGY_BINARY ?? "agy",
     args: ["acp", "--disable-telemetry"],

@@ -7,7 +7,7 @@ Built for long-session reliability, not feature bloat. Better Paseo Antigravity 
 | Common failure mode | How Better Paseo Antigravity handles it |
 | --- | --- |
 | Long-running tools or approvals killed for silence | Waits silently without no-progress notices or termination based only on silence. Completed tool calls can leave background work running; use Stop if a session appears stuck. |
-| Hung stop/cancel requests and orphaned processes | Targets only the in-flight requests, foreground tools and approvals active at cancel time (including restored approvals without an active turn), each with a 5-second fallback deadline. Shutdown runs a time-bounded graceful ACP close followed by detached POSIX process-group cleanup. Later requests never inherit an old cancel deadline. |
+| Hung stop/cancel requests and orphaned processes | Targets only the in-flight requests, foreground tools and approvals active at cancel time (including restored approvals without an active turn), each with a 5-second fallback deadline. Shutdown runs a time-bounded graceful ACP close followed by detached POSIX process-group cleanup (`SIGTERM` → 1s grace → `SIGKILL`) on macOS/Linux, or 3-phase process-tree cleanup (`stdin` EOF grace → `taskkill /T /F` → read-only CIM orphan sweep with PID-reuse guards, supporting `.exe` and `.cmd`/`.bat` wrappers) on Windows. Later requests never inherit an old cancel deadline. |
 | Swallowed root-cause errors on disconnect | Captures the underlying transport, watchdog, exit-code, or signal diagnostics before closing the stream so generic SDK errors do not hide the real cause. |
 | Truncated or stalled large history replays | Follows the native `session/load` boundary in `agy >= 1.5.15`, preserving wire order, fragmented UTF-8 decoding, and backpressure without waiting for stream silence. Live updates appear immediately after restore without requiring a new prompt. |
 | False timeouts after laptop sleep/wake | Detects host suspend and clock jumps (>5s timer gap), rebasing pre-sleep work (including work started in the final timer slice before suspend) while keeping fresh post-wake deadlines intact. |
@@ -19,7 +19,7 @@ Select Better Paseo Antigravity when creating a new agent. Existing sessions cre
 
 ## Setup and requirements
 
-- **OS**: macOS or Linux (Windows is unsupported due to POSIX process-group signaling).
+- **OS**: macOS, Linux, or Windows (pure TypeScript ESM with zero native dependencies; no Administrator or Developer Mode required).
 - **Paseo**: `>=0.17.3 <0.18.0`.
 - **Antigravity CLI**: Official `agy` `>=1.5.15` installed and signed in on the daemon host (`1.5.16` recommended for its upstream subagent approval/question forwarding fix).
 
@@ -31,4 +31,4 @@ Usage queries include session environment overrides. Custom ACP `--app-data-dir`
 
 ## Privacy and boundaries
 
-Prompts, tool outputs, and usage queries go to Google's Antigravity backend through the local official `agy` CLI using your existing sign-in. The plugin does not create a separate OAuth flow, account directory, or network proxy. It does not copy or store credentials, and it does not overwrite `GEMINI_HOME`, `SSH_*`, or `BROWSER`. It does not read private native session SQLite databases or transcripts. Progress notices inserted by older versions remain in timeline history. Account eligibility, rate limits, and network failures cannot be bypassed by the plugin.
+Prompts, tool outputs, and usage queries go to Google's Antigravity backend through the local official `agy` CLI using your existing sign-in. The plugin does not create a separate OAuth flow, account directory, or network proxy. It does not copy or store credentials, and it does not overwrite `GEMINI_HOME`, `SSH_*`, or `BROWSER`. It does not read private native session SQLite databases or transcripts. Progress notices inserted by older versions remain in timeline history. Account eligibility, rate limits, and network failures cannot be bypassed by the plugin. On Windows, without a Win32 Job Object (avoided to keep zero native addons or dynamic C# compilation), deeper descendants whose intermediate parent exited before the Phase 3 `Win32_Process` snapshot cannot be linked back via a single `ParentProcessId` snapshot, hard-killing the Paseo daemon itself does not auto-reap child processes, and child termination reports exit codes rather than POSIX signals.

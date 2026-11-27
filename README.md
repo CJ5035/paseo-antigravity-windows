@@ -13,7 +13,7 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 | Failure mode | How Better Paseo Antigravity handles it |
 | --- | --- |
 | Silent stalls vs. long-running work | Waits silently without no-progress notices or silence-only termination. Completed tools can leave native background work running; use Stop when a session appears stuck. |
-| Hung stop/cancel & orphaned processes | Bounds explicit Stop delivery independently of the write queue, retains a 5-second fallback deadline per canceled target, followed by time-bounded graceful ACP close and detached POSIX process-group cleanup (`SIGTERM` → 1s grace → `SIGKILL`). |
+| Hung stop/cancel & orphaned processes | Bounds explicit Stop delivery independently of the write queue, retains a 5-second fallback deadline per canceled target, followed by time-bounded graceful ACP close and platform-native cleanup: detached POSIX process-group cleanup (`SIGTERM` → 1s grace → `SIGKILL`) on macOS/Linux, or 3-phase process-tree cleanup (`stdin` EOF grace → `taskkill /T /F` → read-only CIM orphan sweep with PID-reuse guards, supporting `.exe` and `.cmd`/`.bat` wrappers) on Windows. |
 | Cancel races & stale tool tracking | Ignores idle cancels, isolates `session/load` replay from live tracking, scopes cancel deadlines per target, and retires tools only on explicit tool-terminal events. |
 | Swallowed root-cause errors | Records transport, watchdog, exit-code, and signal failure details before closing the stream so generic SDK errors never hide the real cause. |
 | Broken large history replay | Uses `agy >= 1.5.15`'s protocol-ordered `session/load` boundary with fragmented UTF-8 decoding and backpressure safety; live updates appear immediately after restore. |
@@ -25,10 +25,11 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
   - Waits silently during idle periods and quiet active turns, without inserting no-progress notices.
   - Does not infer deadlock from silence or completed tool calls; native background work may still be running.
   - Retains startup/control-request deadlines, explicit Stop fallback and transport-error cleanup. A silent deadlock requires manual Stop; prompts are never resent automatically.
-- **Reliable cancellation and process-group cleanup**
+- **Reliable cancellation and process-tree cleanup**
   - Enforces a 5-second fallback deadline for canceled prompts, foreground tools and approvals, including restored approvals without an active turn.
-  - Performs a time-bounded graceful ACP close (5-second grace) followed by detached POSIX process-group cleanup (`SIGTERM` with 1-second grace, then `SIGKILL`).
-  - Handles `ESRCH` and `EPERM` races safely so exited leaders never cause infinite waits or stray signals.
+  - Performs a time-bounded graceful ACP close (5-second grace), followed by platform-native cleanup:
+    - **macOS / Linux**: detached POSIX process-group cleanup (`SIGTERM` with 1-second grace, then `SIGKILL`), handling `ESRCH` and `EPERM` races safely so exited leaders never cause infinite waits or stray signals.
+    - **Windows**: 3-phase process-tree cleanup within a 6-second default shutdown budget — (1) `stdin` EOF grace (300ms default, zero external spawns on clean exit), (2) `taskkill /T /F` (falling back to synchronous `process.kill(pid, "SIGKILL")` while the root stays alive), and (3) a read-only PowerShell `Get-CimInstance Win32_Process` orphan sweep with kernel-handle exit checks, `spawnedAt`/`rootExitedAt` PID-reuse guards, and per-hop monotonic creation-time validation.
 - **Cancel race and stale tool-call protection**
   - Ignores idle cancel requests so they cannot poison or kill a subsequent turn.
   - Keeps `session/load` history replay out of live tool-call tracking.
@@ -46,7 +47,8 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
   - Flushes `StringDecoder` and parses trailing newline-free frames on EOF.
   - Avoids discarding queued replies on `EPIPE` and respects consumer backpressure without manufacturing premature EOF.
 - **Full official CLI compatibility and quota reporting**
-  - Reuses your existing `agy` login, config, and environment (`GEMINI_HOME`, `SSH_*`, and `BROWSER` are never overwritten).
+  - Reuses your existing `agy` login, config, and environment (`GEMINI_HOME`, `SSH_*`, and `BROWSER` are never overwritten), with case-insensitive environment lookup/merging on Windows and usage account keys resolving `ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME` → `homedir()` (lowercased on `win32`).
+  - On Windows, supports direct `.exe` launches (`shell: false`, `windowsHide: true`) and `.cmd`/`.bat` wrappers via `ComSpec` (`/d /v:off /s /c`, double-escaped arguments, filtered `PATHEXT`-first resolution, no untrusted `cwd` fallback), and normalizes Windows drive/strict UNC paths and `file:///C:/...` URLs in `session/list` while leaving Win32 device/NT paths (`\\.\`, `\\?\`, `\\??\`) and percent-encoded UNC host/share paths untouched.
   - Keeps per-model thinking options, slash commands, skills, native/MCP tool-call mappings, and opt-in `Full access` mode.
   - Restores real CLI version + ACP handshake diagnostics in provider status checks and quota reporting via `agy -p /usage --output-format json`.
   - Status probes share a ~95-second cold-start budget across version checking and handshake, and preserve recognized sign-in diagnostics without exposing authorization URLs.
@@ -70,7 +72,7 @@ The reproducible fix concerns input backpressure blocking cancellation. It does 
 
 ## Requirements
 
-- **OS**: macOS or Linux (Windows is not currently supported due to POSIX process-group signaling)
+- **OS**: macOS, Linux, or Windows (pure TypeScript ESM with zero native dependencies; no Administrator or Developer Mode required)
 - **Paseo**: `>=0.17.3 <0.18.0`
 - **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
 
@@ -115,6 +117,7 @@ paseo plugin update better-paseo-antigravity
 - Does not read private Antigravity SQLite databases, inboxes, or raw transcripts.
 - Never automatically resends prompts after a stall, disconnect, or cancellation.
 - Existing progress notices from older versions remain in timeline history; this version does not insert new no-progress notices.
+- On Windows, the plugin remains pure TypeScript with zero native addons or dynamic C# compilation (no Win32 Job Object): if an intermediate descendant process exits before the Phase 3 `Win32_Process` snapshot, deeper descendants cannot be linked back via a single `ParentProcessId` snapshot, and hard-killing the Paseo daemon itself does not auto-reap child processes. Windows child termination reports exit codes rather than POSIX signal names (`SIGTERM`/`SIGKILL`).
 - See [VALIDATION.md](./VALIDATION.md) for the test matrix and verification notes.
 
 ## Development
