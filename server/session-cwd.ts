@@ -1,21 +1,32 @@
 import { lstatSync, statSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderSessionSummary } from "@getpaseo/plugin/server/provider";
 
 type StatPath = (path: string) => { isDirectory(): boolean };
 
+const WINDOWS_DRIVE_ABS = /^[A-Za-z]:[\\/]/;
+const WINDOWS_STRICT_UNC = /^\\\\(?![.?])[^\\/%?]+[\\/][^\\/%?]+[\\/]/;
+
+function isSafeAbsolutePath(cwd: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32")
+    return WINDOWS_DRIVE_ABS.test(cwd) || WINDOWS_STRICT_UNC.test(cwd);
+  return path.posix.isAbsolute(cwd);
+}
+
 /** Normalize ACP session summaries only; never rewrite persistence or history. */
 export function normalizeSessionCwd(
   cwd: string,
   fs: { lstat: StatPath; stat: StatPath } = { lstat: lstatSync, stat: statSync },
+  platform: NodeJS.Platform = process.platform,
 ): string {
+  const sep = platform === "win32" ? /[\\/]/ : "/";
   // Do not introduce separators, NULs, or encoded dot-segment traversal.
   // fileURLToPath alone does not reject %5C or %00 on POSIX.
   if (
     /%(?:2f|5c|00)/i.test(cwd) ||
     cwd.includes("\0") ||
-    cwd.split("/").some((segment) => {
+    cwd.split(sep).some((segment) => {
       if (!/%2e/i.test(segment)) return false;
       const decoded = segment.replace(/%2e/gi, ".");
       return decoded === "." || decoded === "..";
@@ -28,20 +39,20 @@ export function normalizeSessionCwd(
     // Reject relative/ambiguous URLs rather than letting URL parsing silently
     // strip controls, reinterpret backslashes, or discard query/fragment data.
     // An authority without a path (file:// or file://localhost) must not
-    // silently become the root directory. Explicit file:/// is still valid.
+    // silently become the root directory. Explicit file:/// is still valid on POSIX.
     if (
       !/^file:(?:\/(?!\/)|\/\/(?:localhost)?\/)/i.test(cwd) ||
       /[\\?#\u0000-\u0020]/.test(cwd)
     )
       return cwd;
     try {
-      return fileURLToPath(cwd);
+      return fileURLToPath(cwd, { windows: platform === "win32" });
     } catch {
       return cwd;
     }
   }
 
-  if (!isAbsolute(cwd) || !cwd.includes("%")) return cwd;
+  if (!isSafeAbsolutePath(cwd, platform) || !cwd.includes("%")) return cwd;
   let decoded: string;
   try {
     decoded = decodeURIComponent(cwd);
