@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 import { Watch, defaults, type Limits } from "./watch";
+import { mergeEnv, prepareLaunch, type PreparedLaunch } from "./platform";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
 import { LoadBoundary } from "./load-boundary";
@@ -58,21 +59,52 @@ export function createTransport(
   limits: Limits = defaults,
   onFailure: (message: string) => void = () => {},
 ): OwnedTransport {
-  if (process.platform === "win32")
-    throw new Error("当前进程管理实现仅支持 macOS / Linux。");
   for (const [key, value] of Object.entries(limits)) {
     if (key === "quietDiag" && value === undefined) continue;
     if (value === undefined || !Number.isFinite(value) || value <= 0)
       throw new Error("Watch 时间限制必须是正数。");
   }
-  const child = spawn(launch.command, launch.args, {
+  const watch = new Watch(limits);
+  const mergedEnv = mergeEnv(launch.env, context.env);
+  let prepared: PreparedLaunch;
+  try {
+    prepared = prepareLaunch(launch.command, launch.args, mergedEnv, {
+      cwd: context.cwd,
+    });
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.message
+        : "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";
+    onFailure(message);
+    const err = new Error(message);
+    const stream: AcpStream = {
+      readable: new ReadableStream<AcpStreamMessage>({
+        start(c) {
+          c.error(err);
+        },
+      }),
+      writable: new WritableStream<AcpStreamMessage>({
+        write() {
+          throw err;
+        },
+      }),
+    };
+    return {
+      stream,
+      close: () => Promise.resolve(),
+      finished: Promise.resolve(),
+      pid: undefined,
+      watch,
+    };
+  }
+  const spawnedAt = Date.now();
+  const child = spawn(prepared.command, prepared.args, {
+    ...prepared.spawnOptions,
     cwd: context.cwd,
-    env: { ...launch.env, ...context.env },
-    shell: false,
-    detached: true,
+    env: mergedEnv,
     stdio: "pipe",
   });
-  const watch = new Watch(limits);
   const toolResults = new ToolResultMapper();
   const loadBoundary = new LoadBoundary();
   let boundaryPending = false;
@@ -96,7 +128,23 @@ export function createTransport(
     failure: string | undefined;
   let rejectPendingWrite: (() => void) | undefined;
   let groupClosing: Promise<string | undefined> | undefined;
-  const stopOwned = () => (groupClosing ??= stopProcessGroup(child.pid));
+  let exitedAt: number | undefined;
+  let drainDeferred = false;
+  const rootExited = () =>
+    exitedAt !== undefined ||
+    child.exitCode !== null ||
+    child.signalCode !== null;
+  const isPipeOpen = (
+    s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
+  ) => !s.readableEnded && !s.destroyed;
+  const hasOpenPipes = () => isPipeOpen(child.stdout) || isPipeOpen(child.stderr);
+  const stopOwned = () =>
+    (groupClosing ??= stopProcessGroup(child.pid, undefined, {
+      spawnedAt,
+      rootExited,
+      rootExitedAt: () => exitedAt,
+      hasOpenPipes,
+    }));
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let exitInfo:
     | { code: number | null; signal: NodeJS.Signals | null }
@@ -133,6 +181,34 @@ export function createTransport(
       rejectPendingWrite?.();
       child.stdin.destroy();
       watch.activity.clear();
+      if (process.platform === "win32") {
+        if (child.stdout.isPaused()) child.stdout.resume();
+        if (rootExited() && hasOpenPipes()) {
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const finishSettle = () => {
+              if (done) return;
+              done = true;
+              clearTimeout(settleTimer);
+              child.stdout.off("end", check);
+              child.stdout.off("close", check);
+              child.stderr.off("end", check);
+              child.stderr.off("close", check);
+              resolve();
+            };
+            const check = () => {
+              if (!hasOpenPipes()) finishSettle();
+            };
+            child.stdout.on("end", check);
+            child.stdout.on("close", check);
+            child.stderr.on("end", check);
+            child.stderr.on("close", check);
+            const settleTimer = setTimeout(finishSettle, 50);
+            settleTimer.unref();
+            check();
+          });
+        }
+      }
       try {
         const error = await stopOwned();
         if (error) {
@@ -206,20 +282,35 @@ export function createTransport(
       }
     })());
   const drainThenClose = () => {
-    if (!closed && !exitTimer) {
-      // Do not manufacture EOF while stdout is paused with unread final frames.
-      // Reap pipe-holding descendants; only the real stdout 'end' flushes the decoder.
-      exitTimer = setTimeout(() => {
-        void stopOwned().then((error) => {
-          if (error) {
-            recordFailure(error);
-            hint(error);
-            void close();
-          }
-        });
-      }, 1000);
-      exitTimer.unref();
+    if (closed || exitTimer) return;
+    if (process.platform === "win32") {
+      if (!isPipeOpen(child.stdout)) return;
+      if (child.stdout.isPaused()) {
+        drainDeferred = true;
+        return;
+      }
     }
+    // Do not manufacture EOF while stdout is paused with unread final frames.
+    // Reap pipe-holding descendants; only the real stdout 'end' flushes the decoder.
+    exitTimer = setTimeout(() => {
+      exitTimer = undefined;
+      if (closed) return;
+      if (process.platform === "win32") {
+        if (!isPipeOpen(child.stdout)) return;
+        if (child.stdout.isPaused()) {
+          drainDeferred = true;
+          return;
+        }
+      }
+      void stopOwned().then((error) => {
+        if (error) {
+          recordFailure(error);
+          hint(error);
+          void close();
+        }
+      });
+    }, 1000);
+    exitTimer.unref();
   };
   const interval = Math.max(
     10,
@@ -265,6 +356,10 @@ export function createTransport(
           controller.desiredSize > 0
         ) {
           child.stdout.resume();
+          if (process.platform === "win32" && drainDeferred) {
+            drainDeferred = false;
+            drainThenClose();
+          }
         }
         try {
           const next = await reader.read();
@@ -347,6 +442,7 @@ export function createTransport(
   });
   child.stdout.once("end", endOutput);
   child.once("exit", (code, signal) => {
+    exitedAt = Date.now();
     exitInfo = { code, signal };
     exited();
     if (child.stdout.readableEnded) void endOutput();

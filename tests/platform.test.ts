@@ -10,6 +10,7 @@ import {
   prepareLaunch,
   execLaunch,
 } from "../server/platform.ts";
+import { createTransport } from "../server/transport.ts";
 
 test("mergeEnv and getEnv are case-insensitive on win32 and case-sensitive on posix", () => {
   assert.deepEqual(
@@ -319,5 +320,49 @@ test("win32 integration: .cmd wrapper in spaced path round-trips special args, -
     if (childPid) {
       try { process.kill(childPid, "SIGKILL"); } catch { /* already gone */ }
     }
+  }
+});
+
+test("win32 integration: createTransport supports .cmd wrapper, reaps tree on close, and never executes cwd decoy on ENOENT", { skip: process.platform !== "win32" }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-tr-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bat = join(dir, "echo acp.cmd");
+  writeFileSync(
+    bat,
+    `@echo off\r\n"${process.execPath}" -e "require('node:readline').createInterface({input:process.stdin}).on('line',l=>{const m=JSON.parse(l);console.log(JSON.stringify({jsonrpc:'2.0',id:m.id,result:{ok:true,pid:process.pid}}))});setInterval(()=>{},1000)" %*\r\n`,
+  );
+  const tr = createTransport(
+    { command: bat, args: [], env: {} },
+    { cwd: dir, env: {} },
+    () => {},
+  );
+  let childPid: number | undefined;
+  try {
+    const w = tr.stream.writable.getWriter();
+    const r = tr.stream.readable.getReader();
+    await w.write({ jsonrpc: "2.0", id: 7, method: "initialize", params: {} });
+    const reply = (await r.read()).value as { jsonrpc: string; id: number; result: { ok: boolean; pid: number } };
+    assert.equal(reply.id, 7);
+    assert.equal(reply.result.ok, true);
+    childPid = reply.result.pid;
+  } finally {
+    await tr.close();
+  }
+  let childAlive = true;
+  try { process.kill(childPid!, 0); } catch { childAlive = false; }
+  assert.equal(childAlive, false);
+
+  // Decoy agy.cmd in untrusted cwd must NEVER be executed when bare command is missing from PATH
+  writeFileSync(join(dir, "decoy-agy.cmd"), "@echo off\r\necho HIJACKED\r\n");
+  const missing = createTransport(
+    { command: "decoy-agy", args: [], env: { PATH: "" } },
+    { cwd: dir, env: {} },
+    () => {},
+  );
+  try {
+    await assert.rejects(missing.stream.readable.getReader().read(), /启动/);
+  } finally {
+    await missing.close();
+    await missing.finished;
   }
 });

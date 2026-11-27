@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createTransport } from "../server/transport.ts";
 
-test("slow consumption backpressures a large producer and preserves every frame", { timeout: 15000 }, async () => {
+test("slow consumption backpressures a large producer and preserves every frame", { timeout: process.platform === "win32" ? 30000 : 15000 }, async () => {
   const dir = await mkdtemp(join(tmpdir(), "agy-pressure-"));
   const marker = join(dir, "drained");
   const count = 2000;
