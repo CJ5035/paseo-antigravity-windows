@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { provider } from "../server/provider.ts";
-import { Usage } from "../server/usage.ts";
+import { cliVersion } from "../server/cli-version.ts";
 const fixture = fileURLToPath(new URL("./fixture.mjs", import.meta.url));
 const launch = (scenario = "") => ({
   command: process.execPath,
@@ -56,38 +56,20 @@ test("installation inspect preserves custom prefix without acp", async () => {
   assert.equal(result.status, "installed");
   if (result.status === "installed") assert.equal(result.version, "1.5.15");
 });
-test("Plugin usage source discovers account and parses official usage format", async () => {
-  const s = new Usage().registration();
-  const p = provider();
-  assert.equal(p.id, "better-paseo-antigravity");
-  assert.equal(p.label, "Better Paseo Antigravity");
-  assert.equal(s.id, p.id);
-  assert.equal(s.provider, p.id);
-  assert.equal(s.label, p.label);
-  const accounts = await s.discover({ kind: "global", launch: launch() });
-  assert.equal(accounts.length, 1);
-  const result = await s.fetch(accounts[0]!.input);
-  assert.equal(result.status, "available");
-  if (result.status === "available") {
-    assert.equal(result.windows.length, 1);
-    assert.equal(result.windows[0]?.usedPct, 25);
-  }
-  assert.equal(
-    (await s.discover({
-      kind: "session",
-      provider: p.id,
-      env: {},
-      launch: launch(),
-    })).length,
-    1,
-  );
-  assert.deepEqual(
-    await s.discover({
-      kind: "session",
-      provider: "antigravity-plus",
-      env: {},
-      launch: launch(),
-    }),
-    [],
-  );
+test("installation failure and cancellation have safe diagnostics", async () => {
+  const inspect = provider().installation!.inspect!;
+  const target = {
+    command: process.execPath,
+    args: ["-e", 'console.error("PRIVATE_SENTINEL");process.exit(2)', "--", "acp"],
+    env: {},
+    resolved: true,
+  };
+  await assert.rejects(inspect({launch: target, signal: new AbortController().signal}),
+    (e: Error) => !e.message.includes("PRIVATE_SENTINEL") && e.cause === undefined);
+  const abort = new AbortController(); abort.abort(new Error("PRIVATE_SENTINEL"));
+  await assert.rejects(inspect({launch: target, signal: abort.signal}),
+    (e: Error) => e.name === "AbortError" && !e.message.includes("PRIVATE_SENTINEL") && e.cause === undefined);
 });
+for (const [text, version] of [["v1.5.16","1.5.16"],["agy v1.5.16 (build)","1.5.16"],
+  ["1.5.15","1.5.15"],["1.5.16.2",undefined],["word1.5.16",undefined],["unknown",undefined]])
+  test(`shared version parsing: ${text}`, () => assert.equal(cliVersion(text!), version));

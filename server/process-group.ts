@@ -2,10 +2,12 @@ import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { performance } from "node:perf_hooks";
 
 export interface GroupOps {
   signal(signal: NodeJS.Signals | 0): void;
   sleep(ms: number): Promise<void>;
+  /** Monotonic elapsed time, not wall-clock time. */
   now(): number;
 }
 
@@ -469,7 +471,7 @@ export function stopProcessGroup(
         process.kill(-pid, s);
       },
       sleep,
-      now: Date.now,
+      now: () => performance.now(),
     },
     graceMs ?? 1000,
   );
