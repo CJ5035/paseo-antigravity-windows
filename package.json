@@ -5,8 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.client.json --noEmit",
-    "test": "node --import tsx --test --test-concurrency=4 tests/*.test.ts",
-    "test:live": "node --import tsx scripts/live.ts"
+    "test": "node --import tsx --test --test-concurrency=4 tests/*.test.ts"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.17.3",

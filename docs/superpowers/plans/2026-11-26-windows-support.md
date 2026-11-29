@@ -1,5 +1,7 @@
 # Windows Support Implementation Plan
 
+> **2026-11-29 update:** Real-account live scripts (`scripts/live.ts`, `scripts/live-session-cwd.ts`) and the `test:live` command were removed. Live-test references below are historical and not runnable.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add full Windows (`win32`) support to `better-paseo-antigravity` with complete functional and stability parity to macOS / Linux while keeping POSIX behavior 100% unchanged.
@@ -40,7 +42,6 @@
 | `tests/lifecycle.test.ts` | Modify | `"signal-term"` expected diagnostic `"退出码 1"` on `win32` |
 | `tests/status-usage.test.ts` | Modify | Windows `statusTimeoutMs` adjustments (`2000` for `slow-init`, `500` for `init-hang`) |
 | `tests/usage-hardening.test.ts` | Modify | Add Windows `USERPROFILE` & case-insensitive `accountKey` tests |
-| `scripts/live-session-cwd.ts` | Modify | Use `realpathSync.native` from `"node:fs"` |
 | `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `VALIDATION.md` | Modify | Document Windows support, boundaries, and verification results |
 
 ---
@@ -1762,7 +1763,7 @@ export async function execLaunch(
 Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/platform.test.ts }`
 Expected: `tsc --noEmit` exits 0; all tests in `tests/platform.test.ts` PASS.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```powershell
 git add server/platform.ts tests/platform.test.ts
@@ -2038,7 +2039,7 @@ Modify `server/transport.ts`:
 Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts tests/stop-pressure.test.ts tests/platform.test.ts }`
 Expected: All tests PASS on Windows.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```powershell
 git add server/transport.ts tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts tests/platform.test.ts
@@ -2343,7 +2344,7 @@ export function normalizeSessionCwds(
 Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { node --import tsx --test tests/session-cwd.test.ts }`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```powershell
 git add server/session-cwd.ts tests/session-cwd.test.ts
@@ -2456,7 +2457,7 @@ Expected: FAIL because `accountKey` is not yet exported / Windows-normalized.
 Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }`
 Expected: `tsc --noEmit` exits 0; **all 25 test files** (24 existing + `tests/platform.test.ts`) PASS with 0 failures!
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```powershell
 git add server/usage.ts server/cli-version.ts server/provider.ts tests/usage-hardening.test.ts tests/provider.test.ts tests/lifecycle.test.ts tests/status-usage.test.ts
@@ -2465,10 +2466,9 @@ git commit -m "feat(win32): adapt usage, cli-version, provider, and cross-platfo
 
 ---
 
-### Task 6: Live Script Fix, Documentation Updates & Final Verification Gate
+### Task 6: Documentation Updates & Final Verification Gate
 
 **Files:**
-- Modify: `scripts/live-session-cwd.ts:5, 67`
 - Modify: `README.md`
 - Modify: `OVERVIEW.md`
 - Modify: `OVERVIEW.zh-CN.md`
@@ -2476,15 +2476,9 @@ git commit -m "feat(win32): adapt usage, cli-version, provider, and cross-platfo
 
 **Interfaces:**
 - Consumes: Completed Tasks 1–5.
-- Produces: Windows-compatible live scripts, accurate bilingual documentation, and verified test counts in `VALIDATION.md`.
+- Produces: Accurate bilingual documentation and verified test counts in `VALIDATION.md`.
 
-- [ ] **Step 1: Fix `scripts/live-session-cwd.ts` for Windows 8.3 short paths**
-
-In `scripts/live-session-cwd.ts`:
-- Import `realpathSync` from `"node:fs"` (removing `realpath` from `"node:fs/promises"`).
-- Replace `const cwd = await realpath(join(root, "中文 空格"));` with `const cwd = realpathSync.native(join(root, "中文 空格"));`.
-
-- [ ] **Step 2: Run full test suite + repeat runs of timing-critical tests and capture exact counts**
+- [ ] **Step 1: Run full test suite + repeat runs of timing-critical tests and capture exact counts**
 
 Run:
 ```powershell
@@ -2496,7 +2490,7 @@ for ($i = 1; $i -le 3; $i++) {
 ```
 Expected: `pnpm typecheck` passes, full `pnpm test` passes with exact test count recorded, and 3× repeated timing-critical suite runs pass with zero flakes.
 
-- [ ] **Step 3: Update `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, and `VALIDATION.md`**
+- [ ] **Step 2: Update `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, and `VALIDATION.md`**
 
 1. **`README.md`**:
    - Update **Requirements** (`**OS**: macOS, Linux, or Windows`).
@@ -2505,16 +2499,16 @@ Expected: `pnpm typecheck` passes, full `pnpm test` passes with exact test count
 2. **`OVERVIEW.md` & `OVERVIEW.zh-CN.md`**:
    - Update OS requirements and reliability table/boundaries consistently in both English and Chinese (no overclaiming).
 3. **`VALIDATION.md`**:
-   - Append a Windows support verification section recording the exact Node.js version, OS, `pnpm typecheck` result, exact `pnpm test` pass/skip count, 3× timing-critical repeat run result, and (if explicitly requested by the user) live `agy.exe` test outcomes (`pnpm test:live --confirm-live` & `scripts/live-session-cwd.ts --confirm-live`).
+   - Append a Windows support verification section recording the exact Node.js version, OS, `pnpm typecheck` result, exact `pnpm test` pass/skip count, 3× timing-critical repeat run result.
 
-- [ ] **Step 4: Run final gate (`pnpm typecheck`, `pnpm test`, `git diff --check`)**
+- [ ] **Step 3: Run final gate (`pnpm typecheck`, `pnpm test`, `git diff --check`)**
 
 Run: `pnpm typecheck; if ($LASTEXITCODE -eq 0) { pnpm test }; if ($LASTEXITCODE -eq 0) { git diff --check }`
 Expected: All three commands exit 0 with zero trailing whitespace or conflict markers.
 
-- [ ] **Step 5: Commit**
+- [ ] **Step 4: Commit**
 
 ```powershell
-git add scripts/live-session-cwd.ts README.md OVERVIEW.md OVERVIEW.zh-CN.md VALIDATION.md
-git commit -m "docs: document Windows support and update live-session-cwd for native realpath"
+git add README.md OVERVIEW.md OVERVIEW.zh-CN.md VALIDATION.md
+git commit -m "docs: document Windows support"
 ```

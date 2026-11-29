@@ -162,12 +162,6 @@ pnpm typecheck
 pnpm test
 ```
 
-To run the live integration test against your local signed-in `agy` CLI:
-
-```bash
-pnpm test:live --confirm-live
-```
-
 ## License
 
 Portions derived from Paseo's ACP provider patterns remain under the Apache License 2.0 (see [LICENSE-Paseo](./LICENSE-Paseo)).

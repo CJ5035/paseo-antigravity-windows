@@ -1,5 +1,7 @@
 # Windows Support Design for Better Paseo Antigravity
 
+> **2026-11-29 update:** Real-account live scripts (`scripts/live.ts`, `scripts/live-session-cwd.ts`) and the `test:live` command were removed. Live-test references below are historical and not runnable.
+
 - **Date**: 2026-11-25
 - **Status**: Proposed (Pending Review)
 - **Scope**: Full Windows (`win32`) support with feature parity to macOS / Linux, while keeping POSIX behavior 100% unchanged.
@@ -16,7 +18,7 @@
    - Safe root-cause error preservation (no raw stderr, no authorization URLs, no credential leaks).
    - Intact UTF-8 streaming, backpressure (including slow-consumer unread-frame preservation after child exit), `session/load` replay boundary, and sleep/wake resilience.
    - Full official CLI compatibility (`agy.exe` and `.cmd`/`.bat` wrappers), usage quota reporting, and `session/list` CWD normalization.
-3. **Full verification**: `pnpm typecheck` and `pnpm test` pass cleanly on Windows and POSIX; `scripts/live.ts` and `scripts/live-session-cwd.ts` work against local `agy.exe` on Windows.
+3. **Full verification**: `pnpm typecheck` and `pnpm test` pass cleanly on Windows and POSIX.
 
 ### Non-Functional Constraints
 - **Pure TypeScript, zero native dependencies**: No `node-gyp`, no N-API addons, no precompiled `.exe`/`.dll` checked into the repository, no new runtime npm packages.
@@ -51,7 +53,7 @@ provider.ts / usage.ts / cli-version.ts / transport.ts
 | `server/usage.ts` | Modify | Case-insensitive env lookup (`ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME` → `homedir()`), platform-aware `path.join`/`path.resolve`, Windows lowercase `accountKey`, `mergeEnv`, `execLaunch` |
 | `server/cli-version.ts` | Modify | Use `execLaunch` for `--version` checks |
 | `server/provider.ts` | Modify | Use `execLaunch` in `installation.inspect`, `getEnv` for `SSH_*` detection |
-| `tests/*.test.ts` & `scripts/*.ts` | Modify / Add | Fix macOS/POSIX hardcoded test assumptions (`transport`, `transport-regression`, `provider`, `lifecycle`, `status-usage`, `stream-pressure`, `session-cwd`, `live-session-cwd`); add Windows unit & integration tests |
+| `tests/*.test.ts` | Modify / Add | Fix macOS/POSIX hardcoded test assumptions (`transport`, `transport-regression`, `provider`, `lifecycle`, `status-usage`, `stream-pressure`, `session-cwd`); add Windows unit & integration tests |
 | `README.md`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`, `VALIDATION.md` | Modify | Update OS requirements, process cleanup documentation, known boundaries, and validation records |
 
 ---
@@ -402,12 +404,12 @@ Add an optional `platform: NodeJS.Platform = process.platform` parameter to `nor
 4. **`tests/usage-hardening.test.ts` (Extended)**:
    - Windows `USERPROFILE` override, case-insensitive path deduplication (`C:\Users\A` vs `c:\users\a`), and cross-platform `p.join` + `p.resolve` correctness on both `win32` and `posix`.
 
-### 5.3 Live Verification on Windows
-Run on this Windows host against installed `agy.exe`:
+### 5.3 Verification on Windows
+Run on this Windows host:
 - `pnpm typecheck`
 - `pnpm test`
-- `pnpm test:live --confirm-live` (catalog, session open, prompt, close, resume/replay, live Stop/cancel, post-stop prompt, idle stop)
-- `node --import tsx scripts/live-session-cwd.ts --confirm-live` (updating `scripts/live-session-cwd.ts:67` to import `realpathSync` from `"node:fs"` and use `realpathSync.native(...)`, since `node:fs/promises` `realpath` has no `.native` property in Node 22; verifies non-ASCII + space Windows directory list/normalize/restore)
+
+Real-account live verification commands were removed on 2026-11-29.
 
 ---
 
