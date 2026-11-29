@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
-import { Watch, defaults, type Limits } from "./watch";
+import { Watch, defaults, type Limits, type StallWatchConfig } from "./watch";
 import { mergeEnv, prepareLaunch, type PreparedLaunch } from "./platform";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
@@ -19,6 +19,7 @@ export interface OwnedTransport {
   finished: Promise<void>;
   pid: number | undefined;
   watch: Watch;
+  readonly usable: boolean;
 }
 const MAX_FRAME = 16 * 1024 * 1024;
 function parse(line: string): AcpStreamMessage {
@@ -27,18 +28,18 @@ function parse(line: string): AcpStreamMessage {
     line.startsWith("https://accounts.google.com/")
   )
     throw new Error(
-      "官方 CLI 要求登录。请在该主机终端使用现有 agy 登录；插件不会收集授权码。",
+      "Official CLI requires sign-in. Sign in with agy in a terminal on this host; the plugin does not collect authorization codes.",
     );
   let v: unknown;
   try {
     v = JSON.parse(line);
   } catch {
     throw new Error(
-      "Antigravity stdout 返回了非 ACP 数据。请检查 CLI 版本和登录状态。",
+      "Antigravity stdout returned non-ACP data. Check the CLI version and sign-in state.",
     );
   }
   if (!v || typeof v !== "object" || !("jsonrpc" in v) || v.jsonrpc !== "2.0")
-    throw new Error("无效的 ACP 消息。");
+    throw new Error("Invalid ACP message.");
   if (
     "method" in v &&
     v.method === "session/request_permission" &&
@@ -58,13 +59,15 @@ export function createTransport(
   hint: (message: string) => void,
   limits: Limits = defaults,
   onFailure: (message: string) => void = () => {},
+  onStall: (turnId: string) => void = () => {},
+  stallConfig?: () => StallWatchConfig,
 ): OwnedTransport {
   for (const [key, value] of Object.entries(limits)) {
-    if (key === "quietDiag" && value === undefined) continue;
+    if ((key === "quietDiag" || key === "stall") && value === undefined) continue;
     if (value === undefined || !Number.isFinite(value) || value <= 0)
-      throw new Error("Watch 时间限制必须是正数。");
+      throw new Error("Watch time limits must be positive numbers.");
   }
-  const watch = new Watch(limits);
+  const watch = new Watch(limits, stallConfig);
   const mergedEnv = mergeEnv(launch.env, context.env);
   let prepared: PreparedLaunch;
   try {
@@ -75,7 +78,7 @@ export function createTransport(
     const message =
       error instanceof Error
         ? error.message
-        : "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";
+        : "Could not launch the official agy CLI. Check the executable path configured in Paseo.";
     onFailure(message);
     const err = new Error(message);
     const stream: AcpStream = {
@@ -96,6 +99,9 @@ export function createTransport(
       finished: Promise.resolve(),
       pid: undefined,
       watch,
+      get usable() {
+        return false;
+      },
     };
   }
   const spawnedAt = Date.now();
@@ -239,13 +245,13 @@ export function createTransport(
   const consume = () => {
     let pos: number;
     while ((pos = buffer.indexOf("\n")) >= 0) {
-      if (pos > MAX_FRAME) throw new Error("Antigravity 消息超过大小限制。");
+      if (pos > MAX_FRAME) throw new Error("Antigravity message exceeded the maximum frame size.");
       const line = buffer.slice(0, pos).trim();
       buffer = buffer.slice(pos + 1);
       if (line) deliver(parse(line));
     }
     if (buffer.length > MAX_FRAME)
-      throw new Error("Antigravity 消息超过大小限制。");
+      throw new Error("Antigravity message exceeded the maximum frame size.");
   };
   const endOutput = (): Promise<void> =>
     (ending ??= (async () => {
@@ -270,17 +276,17 @@ export function createTransport(
         }
         if (closed) return;
         const detail = exitInfo?.signal
-          ? `（信号 ${exitInfo.signal}）`
+          ? ` (signal ${exitInfo.signal})`
           : typeof exitInfo?.code === "number"
-            ? `（退出码 ${exitInfo.code}）`
+            ? ` (exit code ${exitInfo.code})`
             : "";
         recordFailure(
-          `Antigravity CLI 已关闭输出或退出${detail}。请刷新会话后继续；未重发消息。`,
+          `Antigravity CLI closed output or exited${detail}. Refresh the session to continue; the message was not resent.`,
         );
         // close() preserves queued replies; error() would discard them.
         void close().catch(() => {});
       } catch (e) {
-        fail(e instanceof Error ? e.message : "ACP 尾帧错误。");
+        fail(e instanceof Error ? e.message : "ACP trailing frame error.");
       }
     })());
   const drainThenClose = () => {
@@ -318,7 +324,8 @@ export function createTransport(
   };
   const interval = Math.max(
     10,
-    Math.min(500, limits.startup, limits.cancel, limits.quietDiag ?? 120_000),
+    Math.min(500, limits.startup, limits.cancel, limits.quietDiag ?? 120_000,
+      limits.stall ?? defaults.stall!),
   );
   let lastTick = Date.now();
   const timer = setInterval(() => {
@@ -328,6 +335,7 @@ export function createTransport(
     lastTick = now;
     const result = watch.check(now);
     if (result.failure) fail(result.failure);
+    else if (result.stall && !closed && !failure && !ending) onStall(result.stall);
   }, interval);
   timer.unref();
   const source = new ReadableStream<AcpStreamMessage>({
@@ -387,7 +395,7 @@ export function createTransport(
     }),
     writable: new WritableStream<AcpStreamMessage>({
       write(frame) {
-        if (closed) throw new Error(failure ?? "Antigravity 连接已关闭。");
+        if (closed) throw new Error(failure ?? "Antigravity connection is closed.");
         loadBoundary.outgoing(frame);
         watch.observe("out", frame, Date.now());
         const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
@@ -398,7 +406,7 @@ export function createTransport(
             settled = true;
             rejectPendingWrite = undefined;
             watch.activity.writeEnd(seq, !error, Date.now());
-            if (error) reject(new Error(failure ?? "Antigravity 连接已关闭。"));
+            if (error) reject(new Error(failure ?? "Antigravity connection is closed."));
             else resolve();
           };
           rejectPendingWrite = () => complete(new Error("closed"));
@@ -406,13 +414,13 @@ export function createTransport(
             child.stdin.write(JSON.stringify(frame) + "\n", error => {
               if (settled) return;
               if (error && !closed) {
-                recordFailure("Antigravity 输入管道已关闭。");
+                recordFailure("Antigravity stdin pipe closed.");
                 drainThenClose();
               }
               complete(error);
             });
           } catch {
-            recordFailure("Antigravity 输入管道写入失败。");
+            recordFailure("Failed to write to Antigravity stdin pipe.");
             drainThenClose();
             complete(new Error("write failed"));
           }
@@ -423,15 +431,15 @@ export function createTransport(
     }),
   };
   child.once("error", () =>
-    fail("无法启动官方 agy，请检查 Paseo 的可执行文件路径。"),
+    fail("Failed to start official agy; check Paseo's executable path."),
   );
   child.stdin.on("error", () => {
     if (!closed) {
-      recordFailure("Antigravity 输入管道已关闭。");
+      recordFailure("Antigravity stdin pipe closed.");
       drainThenClose();
     }
   });
-  child.stdout.on("error", () => fail("Antigravity 输出管道读取失败。"));
+  child.stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe."));
   child.stderr.resume();
   child.stdout.on("data", (chunk: Buffer) => {
     if (closed) return;
@@ -441,7 +449,7 @@ export function createTransport(
       if (controller.desiredSize !== null && controller.desiredSize <= 0)
         child.stdout.pause();
     } catch (e) {
-      fail(e instanceof Error ? e.message : "ACP 协议错误。");
+      fail(e instanceof Error ? e.message : "ACP protocol error.");
     }
   });
   child.stdout.once("end", endOutput);
@@ -458,5 +466,6 @@ export function createTransport(
     finished,
     pid: child.pid,
     watch,
+    get usable() { return !closed && !failure && !ending && !exitInfo; },
   };
 }

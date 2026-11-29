@@ -81,8 +81,8 @@ test("session-list cwd is only a filter, including a deleted directory", {timeou
 });
 
 const signalFailure = process.platform === "win32"
-  ? /退出码 1/
-  : /信号 SIGTERM/;
+  ? /exit code 1/
+  : /signal SIGTERM/;
 
 for (const restore of [false, true]) for (const scenario of ["exit", "signal", "init-exit"]) {
   test(`open failure retains transport root cause (${scenario}, restore=${restore})`, {timeout: 10000}, async () => {
@@ -92,7 +92,7 @@ for (const restore of [false, true]) for (const scenario of ["exit", "signal", "
       assert.equal(event.type, "request.failed");
       if (event.type !== "request.failed") return;
       assert.match(event.error.message, scenario === "signal" ? signalFailure :
-        scenario === "init-exit" ? /退出码 19/ : /退出码 17/);
+        scenario === "init-exit" ? /exit code 19/ : /exit code 17/);
     } finally { await h.c.close(); }
   });
 }
@@ -107,7 +107,7 @@ test("concurrent failures stay request-scoped and reused IDs cannot inherit diag
     for (const [index, event] of results.entries()) {
       assert.equal(event.type, "request.failed");
       if (event.type === "request.failed")
-        assert.match(event.error.message, index === 0 ? /退出码 17/ : signalFailure);
+        assert.match(event.error.message, index === 0 ? /exit code 17/ : signalFailure);
     }
     const specific = await h.send(open("first", "a", "error"));
     assert.equal(specific.type, "request.failed");

@@ -45,9 +45,9 @@ export interface StopProcessGroupOptions {
 }
 
 const PERMISSION_ERROR =
-  "无法确认 Antigravity 进程组已回收（系统拒绝信号）。请检查本机进程权限。";
+  "Could not confirm that the Antigravity process group exited (signal denied by OS). Check local process permissions.";
 const UNVERIFIED_CLEANUP_ERROR =
-  "无法确认 Antigravity 进程树已完全回收，请检查本机残留进程。";
+  "Could not confirm that the Antigravity process tree fully exited. Check for leftover processes on this host.";
 const CIM_MAX_BUFFER = 4 * 1024 * 1024;
 const TASKKILL_BATCH_SIZE = 100;
 

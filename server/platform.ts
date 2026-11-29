@@ -9,8 +9,8 @@ const LAUNCHABLE_EXTS = new Set(DEFAULT_PATHEXT);
 const HAS_LAUNCHABLE_EXT = /\.(?:com|exe|bat|cmd)$/i;
 const BATCH_EXT = /\.(?:cmd|bat)$/i;
 const WINDOWS_ABS_DIR = /^(?:[A-Za-z]:[\\/]|\\\\(?![.?])[^\\/]+[\\/][^\\/]+)/;
-const LAUNCH_NOT_FOUND_ERROR = "无法启动官方 agy，请检查 Paseo 的可执行文件路径。";
-const CONTROL_CHAR_ERROR = "启动参数包含不受支持的控制字符。";
+const LAUNCH_NOT_FOUND_ERROR = "Could not launch the official agy CLI. Check the executable path configured in Paseo.";
+const CONTROL_CHAR_ERROR = "Launch arguments contain unsupported control characters.";
 
 export function getEnv(
   env: Readonly<Record<string, string | undefined>>,

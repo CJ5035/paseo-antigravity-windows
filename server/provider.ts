@@ -17,13 +17,25 @@ import { vendor, options } from "./vendor";
 import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
+import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
+import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
+import {
+  createRecoverySettingsStore,
+  type RecoverySettingsStore,
+  type StallRecoverySettingsHandle,
+} from "./settings-store";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
-interface RequestState { failure?: string }
+interface RequestState { failure?: string; sessionId?: string }
 
 export function provider(
   testOptions: {
     limits?: Limits;
+    recovery?: RecoveryOptions;
+    settings?: StallRecoverySettingsHandle;
+    settingsStore?: RecoverySettingsStore;
+    // Test-only time scale override for converting stallTimeoutSeconds to ms.
+    stallMsFromSeconds?: (seconds: number) => number;
     closeTimeoutMs?: number;
     statusTimeoutMs?: number;
     // Explicit dependency injection for mock executables, never a daemon setting.
@@ -34,7 +46,7 @@ export function provider(
     id: "better-paseo-antigravity",
     label: "Better Paseo Antigravity",
     icon: "icon.svg",
-    description: "复用官方 CLI 登录和配置；静默等待与可控取消。",
+    description: "Reuses official CLI sign-in and configuration; optional SSE stall auto-recovery (off by default, configurable in plugin settings).",
     command: ["agy", "acp", "--disable-telemetry"],
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity",
     installation: {
@@ -62,22 +74,22 @@ export function provider(
     },
     async status({ launch }) {
       if (!launch)
-        return { available: false, diagnostic: "未找到官方 agy CLI。" };
+        return { available: false, diagnostic: "Official agy CLI not found." };
       const ssh = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].find(
         (key) => getEnv(launch.env, key),
       );
       const signIn = ssh
-        ? `SSH 环境（${ssh}）：CLI 的登录来源可能与本机终端不同。`
-        : "非 SSH 环境：沿用 CLI 原有登录来源。";
+        ? `SSH environment (${ssh}): CLI sign-in source may differ from a local terminal.`
+        : "Non-SSH environment: uses the CLI's existing sign-in source.";
       const deadline =
         Date.now() +
         (testOptions.statusTimeoutMs ?? options.startupTimeoutMs ?? 95000);
       const remaining = () => Math.max(1, deadline - Date.now());
-      let phase = "CLI 版本检查";
+      let phase = "CLI version check";
       let safeFailure: string | undefined;
       try {
         const version = await (testOptions.checkVersion ?? checkCliVersion)(launch, remaining());
-        phase = "ACP 握手";
+        phase = "ACP handshake";
         const probes = new Set<OwnedTransport>();
         try {
           const probe = runAcpProvider({
@@ -96,6 +108,8 @@ export function provider(
                 (message) => {
                   safeFailure ??= message;
                 },
+                () => {},
+                () => ({ enabled: false, stallMs: defaults.stall! }),
               );
               probes.add(t);
               return t.stream;
@@ -112,21 +126,21 @@ export function provider(
         }
         return {
           available: true,
-          diagnostic: `CLI ${version} 与 ACP 握手正常。账号及模型访问仍由创建会话验证。\n${signIn}`,
+          diagnostic: `CLI ${version} and ACP handshake succeeded. Account and model access are still verified when opening a session.\n${signIn}`,
         };
       } catch (error) {
-        if (phase === "CLI 版本检查" && error instanceof Error)
+        if (phase === "CLI version check" && error instanceof Error)
           safeFailure = error.message;
         return {
           available: false,
           // Only our fixed transport diagnostics are safe to show. Never echo raw
           // exec/SDK errors, which can contain command output or an authorization URL.
-          diagnostic: `${safeFailure ?? `${phase}失败或超过启动时限。请检查可执行文件、acp 参数与登录环境。`}\n${signIn}`,
+          diagnostic: `${safeFailure ?? `${phase} failed or exceeded the startup timeout. Check the executable, acp arguments, and sign-in environment.`}\n${signIn}`,
         };
       }
     },
     async connect(request): Promise<ProviderConnection> {
-      if (!request.launch) throw new Error("缺少官方 CLI 启动配置。");
+      if (!request.launch) throw new Error("Missing official CLI launch configuration.");
       const launch = request.launch;
       await (testOptions.checkVersion ?? checkCliVersion)(launch);
       const scope = new AsyncLocalStorage<Context & { request?: RequestState }>();
@@ -157,13 +171,55 @@ export function provider(
       const emit = (e: ProviderEvent) => {
         if (!closed) for (const l of listeners) l(e);
       };
+      const store = testOptions.settingsStore ??
+        (testOptions.settings ? createRecoverySettingsStore(testOptions.settings) : undefined);
+      const ownsStore = !testOptions.settingsStore && store !== undefined;
+      if (store) await store.ready();
+      const stallMsFromSeconds = testOptions.stallMsFromSeconds ?? ((seconds: number) => seconds * 1000);
+      const getRecoveryConfig = (): RecoveryConfig => {
+        if (testOptions.recovery?.getConfig) return testOptions.recovery.getConfig();
+        if (store) {
+          const s = store.get();
+          return {
+            enabled: s.enabled,
+            stallMs: stallMsFromSeconds(s.stallTimeoutSeconds),
+            maxContinuations: s.maxContinuations,
+          };
+        }
+        return {
+          enabled: testOptions.recovery?.enabled ?? STALL_RECOVERY_DEFAULTS.enabled,
+          stallMs: testOptions.limits?.stall ?? defaults.stall!,
+          maxContinuations: testOptions.recovery?.maxContinuations ?? STALL_RECOVERY_DEFAULTS.maxContinuations,
+        };
+      };
+      const recovery = new Recovery({
+        transport: sessionId => transports.get(sessionId),
+        // Do not enqueue an automatic prompt behind configure/open/close work in
+        // the SDK mutation lane: an admitted queued prompt cannot be retracted.
+        pending: sessionId => (replacements.get(sessionId)?.size ?? 0) > 0 ||
+          [...requests.values()].some(r => r.sessionId === sessionId),
+        send: input => connection.send(input, true),
+        emit,
+      }, testOptions.limits?.stall ?? defaults.stall!, {
+        ...testOptions.recovery,
+        getConfig: getRecoveryConfig,
+      });
+      const offSettings = store?.onChange(() => {
+        const now = Date.now();
+        for (const t of transports.values()) t.watch.syncRecovery(now);
+        recovery.onConfigChange();
+      });
+      const cleanupSettings = () => {
+        offSettings?.();
+        if (ownsStore) store?.dispose();
+      };
       const shim = runAcpProvider({
         id: "better-paseo-antigravity",
         label: "Better Paseo Antigravity",
         acpOptions: options,
         transformers: [vendor],
         connector: () => {
-          if (closed) throw new Error("Provider 已关闭。");
+          if (closed) throw new Error("Provider is closed.");
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
           if (context.sessionId) failures.delete(context.sessionId);
           const transport = createTransport(
@@ -188,6 +244,14 @@ export function provider(
               if (context.sessionId && !failures.has(context.sessionId))
                 failures.set(context.sessionId, message);
             },
+            turnId => {
+              if (context.sessionId && transports.get(context.sessionId) === transport)
+                recovery.stall(context.sessionId, turnId);
+            },
+            () => {
+              const cfg = getRecoveryConfig();
+              return { enabled: cfg.enabled, stallMs: cfg.stallMs };
+            },
           );
           if (context.sessionId) transports.set(context.sessionId, transport);
           owned.add(transport);
@@ -205,10 +269,13 @@ export function provider(
       try {
         core = await shim.connect(request);
       } catch (e) {
+        cleanupSettings();
         await Promise.allSettled([...owned].map((t) => t.close()));
         throw e;
       }
       const off = core.onEvent((e) => {
+        const wireStopReason = "sessionId" in e
+          ? transports.get(e.sessionId)?.watch.turn?.stopReason : undefined;
         const requestFailure = e.type === "request.failed"
           ? requests.get(e.requestId)?.failure : undefined;
         if ((e.type === "request.completed" || e.type === "request.failed" ||
@@ -269,11 +336,11 @@ export function provider(
                   id: empty ? "antigravity-empty" : "antigravity-tool-only",
                   severity: empty ? "warning" : "info",
                   title: empty
-                    ? "本轮已结束，但没有返回正文或工具结果。请检查官方 CLI 的错误提示；消息没有自动重发。"
-                    : `本轮已结束，${t.failed ? "有前台工具执行失败" : "前台工具已完成"}，但之后没有返回正文；消息没有自动重发。`,
+                    ? "Turn ended without returning text or tool results. Check the official CLI for errors; the message was not resent."
+                    : `Turn ended after foreground tools ${t.failed ? "failed" : "completed"} without returning a follow-up reply; the message was not resent.`,
                 },
               });
-            watch.endTurn(e.turnId);
+            watch.endTurn(e.turnId, e.state === "completed");
           }
         }
         if (
@@ -283,24 +350,27 @@ export function provider(
         ) {
           transports.get(e.sessionId)?.watch.finishTool(e.item.callId);
         }
-        emit(e);
+        if (!recovery.event(e, wireStopReason)) emit(e);
       });
-      return {
+      const connection = {
         version: core.version,
         capabilities: core.capabilities,
-        onEvent(l) {
+        onEvent(l: (e: ProviderEvent) => void) {
           listeners.add(l);
           return () => {
             listeners.delete(l);
           };
         },
-        send(input: ProviderInput) {
-          if (closed) return Promise.reject(new Error("Provider 已关闭。"));
+        send(input: ProviderInput, automatic = false) {
+          if (closed) return Promise.reject(new Error("Provider is closed."));
           const requestId = "requestId" in input && typeof input.requestId === "string"
             ? input.requestId : undefined;
           if (requestId !== undefined && requests.has(requestId))
-            return Promise.reject(new Error("请求标识仍在使用中。"));
-          const reservation: RequestState = {};
+            return Promise.reject(new Error("Request ID is already in use."));
+          if (!automatic) recovery.userInput(input);
+          const reservation: RequestState = {
+            sessionId: "sessionId" in input ? input.sessionId : undefined,
+          };
           // Capture identity before dispatch. Admission is async but immediate;
           // its rejection rolls back only this provisional Stop token. Request
           // completion may arrive before send().then(), so never arm in then().
@@ -356,6 +426,8 @@ export function provider(
         close() {
           return (connectionClosing ??= (async () => {
             closed = true;
+            cleanupSettings();
+            recovery.close();
             off();
             listeners.clear();
             let timer: ReturnType<typeof setTimeout> | undefined;
@@ -388,6 +460,7 @@ export function provider(
           })());
         },
       };
+      return connection;
     },
   };
 }

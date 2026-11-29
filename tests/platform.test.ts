@@ -157,27 +157,27 @@ test("prepareLaunch win32 resolves PATHEXT-first, skips shims/non-launchable ext
   // Unresolved bare command throws coded ENOENT (never falls back to untrusted cwd)
   assert.throws(
     () => prepareLaunch("missing", [], { PATH: ".;.\\bin;C:\\bin" }, { platform: "win32", isFile, hostEnv }),
-    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /启动/.test(err.message),
+    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /launch/i.test(err.message),
   );
 
   // Missing path-qualified .cmd throws coded ENOENT (never invokes cmd.exe)
   assert.throws(
     () => prepareLaunch("C:\\missing\\agy.cmd", [], {}, { platform: "win32", isFile, hostEnv }),
-    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /启动/.test(err.message),
+    (err: NodeJS.ErrnoException) => err.code === "ENOENT" && /launch/i.test(err.message),
   );
 
   // Control characters and quotes in batch path rejected
   assert.throws(
     () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\nbad"], {}, { platform: "win32", isFile, hostEnv }),
-    /控制字符/,
+    /control characters/i,
   );
   assert.throws(
     () => prepareLaunch("C:\\npm\\agy.cmd", ["ok\0bad"], {}, { platform: "win32", isFile, hostEnv }),
-    /控制字符/,
+    /control characters/i,
   );
   assert.throws(
     () => prepareLaunch('C:\\npm\\a"b.cmd', [], {}, { platform: "win32", isFile: () => true, hostEnv }),
-    /控制字符/,
+    /control characters/i,
   );
 });
 
@@ -368,7 +368,7 @@ test("win32 integration: createTransport supports .cmd wrapper, reaps tree on cl
     () => {},
   );
   try {
-    await assert.rejects(missing.stream.readable.getReader().read(), /启动/);
+    await assert.rejects(missing.stream.readable.getReader().read(), /launch/i);
   } finally {
     await missing.close();
     await missing.finished;

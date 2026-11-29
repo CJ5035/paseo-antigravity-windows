@@ -279,7 +279,7 @@ test("stopWindowsTree taskkill denied re-checks rootGone before forceKillPid and
     taskkillTree: async () => "denied",
     forceKillPid: () => "denied",
   });
-  assert.match((await stopWindowsTree(c.ops, 40)) ?? "", /无法确认/);
+  assert.match((await stopWindowsTree(c.ops, 40)) ?? "", /Could not confirm/);
 });
 
 test("stopWindowsTree Phase 3 handles mid-query PID reuse when rootExited lags, batching, survivors, and multi-hop open pipes", async () => {
@@ -384,7 +384,7 @@ test("stopWindowsTree Phase 2 taskkill ok with persistent open pipes and not_fou
       return "denied";
     },
   });
-  assert.match((await stopWindowsTree(stillLive.ops, 40)) ?? "", /无法确认/);
+  assert.match((await stopWindowsTree(stillLive.ops, 40)) ?? "", /Could not confirm/);
   assert.deepEqual(stillLive.calls, ["forceKillPid:5000"]);
 });
 
@@ -430,7 +430,7 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
       return "denied";
     },
   });
-  assert.match((await stopWindowsTree(deniedSurvivor.ops, 0)) ?? "", /系统拒绝信号/);
+  assert.match((await stopWindowsTree(deniedSurvivor.ops, 0)) ?? "", /signal denied by OS/);
   assert.deepEqual(deniedSurvivor.calls, ["forceKillPid:7001", "forceKillPid:7002"]);
 
   // Survivor ignores forceKillPid ("ok" but remains alive) even with closed pipes -> returns safe bounded cleanup diagnostic
