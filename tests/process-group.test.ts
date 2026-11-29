@@ -116,6 +116,7 @@ function makeWinOps(overrides: Partial<WindowsTreeOps> = {}) {
       now += ms;
     },
     now: () => now,
+    wallNow: () => now,
     rootPid: 5000,
     selfPid: 100,
     spawnedAt: 9_000,
@@ -491,6 +492,30 @@ test("stopWindowsTree Phase 3 survivor forceKillPid sweep, budget exhaustion, an
   assert.deepEqual(budgetCap.calls, []);
 });
 
+test("stopWindowsTree Phase 3 compares CIM timestamps on wall clock, not monotonic budget", async () => {
+  const EPOCH = 1_700_000_000_000;
+  let pipesOpen = true;
+  const h = makeWinOps({
+    hasOpenPipes: () => pipesOpen,
+    rootExited: () => true,
+    rootExitedAt: () => EPOCH + 500,
+    spawnedAt: EPOCH - 60_000,
+    wallNow: () => EPOCH + 2_000, // epoch wall clock; the fake monotonic now() stays near 10_000
+    listProcesses: async () => {
+      h.calls.push("listProcesses");
+      return [{ pid: 7000, parentPid: 5000, createdAtMs: EPOCH + 100 }];
+    },
+    taskkillPids: async (pids) => {
+      h.calls.push(`taskkillPids:${pids.join(",")}`);
+      pipesOpen = false;
+      return "ok";
+    },
+  });
+  const result = await stopWindowsTree(h.ops, 40);
+  assert.deepEqual(h.calls, ["listProcesses", "taskkillPids:7000"]);
+  assert.equal(result, undefined);
+});
+
 test("stopProcessGroup(undefined) resolves immediately with undefined", async () => {
   assert.equal(await stopProcessGroup(undefined), undefined);
 });
@@ -640,6 +665,70 @@ test(
         budgetMs: 10_000,
       });
       assert.equal(result, undefined);
+      assert.equal(isLivePid(grandchildPid), false);
+      assert.equal(pipeOpen, false);
+    } finally {
+      child.stdout?.destroy();
+      for (const pid of [child.pid, grandchildPid]) {
+        if (pid !== undefined) {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  },
+);
+
+test(
+  "stopProcessGroup on win32 ignores wall-clock jump while reaping live tree",
+  { skip: process.platform !== "win32" },
+  async (t) => {
+    const spawnedAt = Date.now();
+    const childScript = [
+      'const { spawn } = require("node:child_process");',
+      'const gc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { detached: true, stdio: ["ignore", "inherit", "inherit"], windowsHide: true });',
+      'process.stdout.write(String(gc.pid) + "\\n");',
+      'setInterval(() => {}, 1000);',
+    ].join(" ");
+    const child = spawn(process.execPath, ["-e", childScript], {
+      stdio: ["ignore", "pipe", "ignore"],
+      windowsHide: true,
+    });
+    let grandchildPid: number | undefined;
+    try {
+      assert.ok(child.pid, "child process should have a PID");
+      let exited = false;
+      let exitedAt: number | undefined;
+      let pipeOpen = true;
+      child.once("exit", () => {
+        exited = true;
+        exitedAt = Date.now();
+      });
+      child.stdout.once("close", () => {
+        pipeOpen = false;
+      });
+      grandchildPid = Number(await readFirstLine(child.stdout));
+      child.stdout.resume();
+      assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+      assert.ok(isLivePid(child.pid));
+      assert.ok(isLivePid(grandchildPid));
+
+      // The first read stays real; every later read jumps 60s forward.
+      const realNow = Date.now.bind(Date);
+      let reads = 0;
+      t.mock.method(Date, "now", () => realNow() + (reads++ === 0 ? 0 : 60_000));
+      const result = await stopProcessGroup(child.pid, 50, {
+        spawnedAt,
+        rootExited: () => exited,
+        rootExitedAt: () => exitedAt,
+        hasOpenPipes: () => pipeOpen,
+        budgetMs: 10_000, // as in the Phase 3 integration test: CIM headroom if cleanup falls back to Phase 3
+      });
+      assert.equal(result, undefined);
+      assert.equal(isLivePid(child.pid), false);
       assert.equal(isLivePid(grandchildPid), false);
       assert.equal(pipeOpen, false);
     } finally {

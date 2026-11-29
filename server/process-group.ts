@@ -27,7 +27,10 @@ export interface WindowsTreeOps {
   listProcesses(timeoutMs: number): Promise<readonly WindowsProcessInfo[] | undefined>;
   hasOpenPipes(): boolean;
   sleep(ms: number): Promise<void>;
+  /** Monotonic elapsed milliseconds; use only for budgets and deadlines. */
   now(): number;
+  /** Wall-clock epoch milliseconds; use only for Win32_Process CreationDate comparisons. */
+  wallNow(): number;
   rootPid: number;
   selfPid: number;
   spawnedAt: number;
@@ -229,7 +232,7 @@ export async function stopWindowsTree(
   if (remaining() <= 0)
     return ops.hasOpenPipes() ? UNVERIFIED_CLEANUP_ERROR : undefined;
 
-  const deadObservedAt = ops.now();
+  const deadObservedAt = ops.wallNow();
   const reusedBefore = ops.isAlive(ops.rootPid);
   const rows = await ops.listProcesses(Math.min(4500, remaining()));
   if (!rows) return ops.hasOpenPipes() ? UNVERIFIED_CLEANUP_ERROR : undefined;
@@ -456,7 +459,8 @@ export function stopProcessGroup(
         listProcesses: listWindowsProcesses,
         hasOpenPipes: options.hasOpenPipes ?? (() => false),
         sleep,
-        now: Date.now,
+        now: () => performance.now(),
+        wallNow: Date.now,
         rootPid: pid,
         selfPid: process.pid,
         spawnedAt: options.spawnedAt ?? Date.now(),
