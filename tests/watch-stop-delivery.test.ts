@@ -1,0 +1,170 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { Watch, turnMetadata } from "../server/watch.ts";
+
+const make = () => {
+  const w = new Watch({startup: 1000, cancel: 50});
+  w.startTurn("turn", 0);
+  w.observe("out", {jsonrpc: "2.0", id: 1, method: "session/prompt", params: {sessionId: "s"}}, 0);
+  return w;
+};
+
+for (const order of ["sdk-first", "write-first"]) test(`Stop needs SDK acknowledgement AND local cancel write: ${order}`, () => {
+  const w = make(), token = w.requestStop(1)!;
+  const written = w.beginCancelWrite("s");
+  if (order === "sdk-first") w.acknowledgeStop(token);
+  else written();
+  assert.match(w.check(51).failure!, /stop request.*transmitting/i);
+  if (order === "sdk-first") written();
+  else w.acknowledgeStop(token);
+  assert.deepEqual(w.check(1000), {});
+  assert.equal(turnMetadata(w.turn!).canceled, true);
+});
+
+test("turn end and early SDK completion do not discharge a queued cancel", () => {
+  const w = make(), token = w.requestStop(1)!;
+  w.endTurn("turn");
+  w.acknowledgeStop(token);
+  assert.match(w.check(51).failure!, /stop request.*transmitting/i);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("early SDK Stop completion cannot admit a continuation while cancel is queued", () => {
+  const w = make(), token = w.requestStop(1)!;
+  w.observe("in", {jsonrpc: "2.0", id: 1, result: {stopReason: "cancelled"}}, 2);
+  w.endTurn("turn");
+  w.acknowledgeStop(token);
+  assert.equal(w.canContinue(), false);
+  w.beginCancelWrite("s")();
+  assert.equal(w.canContinue(), true);
+});
+
+test("a wrong-session or earlier cancel completion cannot satisfy a later Stop", () => {
+  const w = make(), earlier = w.beginCancelWrite("s");
+  const token = w.requestStop(1)!;
+  earlier();
+  w.beginCancelWrite("other")();
+  w.acknowledgeStop(token);
+  assert.match(w.check(51).failure!, /stop request/i);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("coalesced Stops join an in-flight cancel and retain independent original deadlines", () => {
+  const w = make(), first = w.requestStop(1)!;
+  const written = w.beginCancelWrite("s");
+  const second = w.requestStop(20)!;
+  w.acknowledgeStop(first);
+  w.acknowledgeStop(second);
+  assert.match(w.check(51).failure!, /stop request/i);
+  written();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("coalesced Stop after the write finished can share an unacknowledged delivery", () => {
+  const w = make(), first = w.requestStop(1)!;
+  w.beginCancelWrite("s")();
+  const second = w.requestStop(20)!;
+  w.acknowledgeStop(second);
+  assert.match(w.check(51).failure!, /stop request/i, "first SDK request is still pending");
+  w.acknowledgeStop(first);
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("completed Stop does not give a fresh Stop credit for an old cancel", () => {
+  const w = make(), first = w.requestStop(1)!;
+  w.beginCancelWrite("s")();
+  w.acknowledgeStop(first);
+  const second = w.requestStop(20)!;
+  w.acknowledgeStop(second);
+  assert.match(w.check(70).failure!, /stop request/i);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("rejected Stop rolls back only its own guard and cannot cancel a newer turn", () => {
+  const w = make(), first = w.requestStop(1)!, second = w.requestStop(2)!;
+  w.settleStop(second, true);
+  const written = w.beginCancelWrite("s");
+  w.startTurn("next", 3);
+  const next = w.turn!;
+  w.acknowledgeStop(first);
+  written();
+  assert.deepEqual(w.check(1000), {});
+  assert.equal(turnMetadata(next).canceled, false);
+});
+
+test("late callback for an older turn cannot release a newer turn's Stop", () => {
+  const w = make(), first = w.requestStop(1)!, oldWritten = w.beginCancelWrite("s");
+  w.startTurn("next", 2);
+  w.observe("out", {jsonrpc: "2.0", id: 2, method: "session/prompt", params: {sessionId: "s"}}, 2);
+  const second = w.requestStop(3)!;
+  w.acknowledgeStop(first);
+  w.acknowledgeStop(second);
+  oldWritten();
+  assert.match(w.check(53).failure!, /stop request/i);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+for (const order of ["ack-first", "write-first"]) test(`queued old cancel cannot credit a new turn whose prompt is still queued: ${order}`, () => {
+  const w = make(), first = w.requestStop(1)!;
+  // Cancel A is queued behind a blocked reply; unlike the late-callback test,
+  // it has NOT entered the transport sink before B and Stop B are registered.
+  w.observe("in", {jsonrpc: "2.0", id: 1, result: {stopReason: "end_turn"}}, 2);
+  w.endTurn("turn");
+  w.startTurn("next", 3);
+  const next = w.turn!, second = w.requestStop(4)!;
+  assert.equal(next.nativeSessionId, undefined, "B's prompt has not reached the wire");
+  if (order === "ack-first") { w.acknowledgeStop(first); w.acknowledgeStop(second); }
+  w.beginCancelWrite("s")(); // Old cancel A writes BEFORE prompt B.
+  w.observe("out", {jsonrpc: "2.0", id: 2, method: "session/prompt", params: {sessionId: "s"}}, 5);
+  if (order === "write-first") { w.acknowledgeStop(first); w.acknowledgeStop(second); }
+  assert.equal(next.stopTokens.has(second), true);
+  assert.equal(next.canceled, false, "no delivery credit from the old cancel");
+  assert.deepEqual(w.check(53), {});
+  assert.match(w.check(54).failure!, /stop request/i, "B retains its independent deadline");
+  w.beginCancelWrite("s")(); // A real cancel AFTER B's prompt can settle B.
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("cancel after a new turn's wire prompt can cover that turn even if queued earlier", () => {
+  const w = make(), first = w.requestStop(1)!;
+  w.startTurn("next", 2);
+  w.observe("out", {jsonrpc: "2.0", id: 2, method: "session/prompt", params: {sessionId: "s"}}, 3);
+  const second = w.requestStop(4)!;
+  w.acknowledgeStop(first); w.acknowledgeStop(second);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("Stop after the turn ended still guards a blocked reply write", () => {
+  const w = new Watch({startup: 1000, cancel: 50});
+  assert.equal(w.requestStop(0), undefined);
+  const seq = w.activity.writeStart(undefined, 1);
+  const token = w.requestStop(2);
+  assert.notEqual(token, undefined);
+  w.acknowledgeStop(token!);
+  w.activity.writeEnd(seq, true, 3); // Reply completion is not cancel delivery.
+  assert.match(w.check(52).failure!, /stop request/i);
+  w.beginCancelWrite("s")();
+  assert.deepEqual(w.check(1000), {});
+});
+
+test("sleep rebases acknowledged-but-undelivered Stop without losing its guard", () => {
+  const w = make(), token = w.requestStop(1)!;
+  w.acknowledgeStop(token);
+  w.resume(10_000, 2);
+  assert.deepEqual(w.check(10_049), {});
+  assert.match(w.check(10_050).failure!, /stop request/i);
+});
+
+test("transport disposal drops delivery bookkeeping; late completion is harmless", () => {
+  const w = make(), token = w.requestStop(1)!, written = w.beginCancelWrite("s");
+  w.acknowledgeStop(token);
+  w.dispose();
+  written();
+  w.acknowledgeStop(token);
+  assert.deepEqual(w.check(1000), {});
+});

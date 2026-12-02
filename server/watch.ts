@@ -36,6 +36,14 @@ interface Turn {
   completed: number;
   failed: number;
 }
+interface StopDelivery {
+  owner?: Turn;
+  written: boolean;
+}
+interface PendingStop {
+  delivery: StopDelivery;
+  acknowledged: boolean;
+}
 interface Call {
   method: string;
   session?: string;
@@ -67,12 +75,12 @@ const record = (value: unknown): Record<string, unknown> =>
     ? (value as Record<string, unknown>)
     : {};
 
-/** One state per native session. Payloads are inspected only for background safety. */
+/** One state per native session. Tool payloads are inspected only for background safety. */
 export class Watch {
   private calls = new Map<Id, Call>();
   private sessions = new Map<string, Session>();
   private permissions = new Map<Id, string>();
-  private stopOwners = new Map<number, Turn>();
+  private stops = new Map<number, PendingStop>();
   turn?: Turn;
   private recoveryDisabled = false;
   private quietSince?: number;
@@ -107,7 +115,7 @@ export class Watch {
     this.quietSince = undefined;
   }
   private safeWorkState() {
-    return [...this.sessions.values()].every(s => !s.replay && !s.background.size &&
+    return this.stops.size === 0 && [...this.sessions.values()].every(s => !s.replay && !s.background.size &&
       !s.cancelPrompts.size && !s.cancelTools.size && !s.cancelApprovals.size);
   }
   canContinue() {
@@ -146,24 +154,54 @@ export class Watch {
   requestStop(now = Date.now()): number | undefined {
     const c = this.counts();
     const approvals = [...this.sessions.values()].some(s => s.approvals.size);
-    if (!this.turn && !c.openPrompts && !c.openTools && !approvals) return;
+    if (!this.turn && !c.openPrompts && !c.openTools && !approvals && !this.activity.hasPendingWrite) return;
     const token = this.activity.requestStop(now);
-    if (this.turn) {
-      this.turn.stopTokens.add(token);
-      this.stopOwners.set(token, this.turn);
-    }
+    // SDKs can coalesce concurrent interrupts into one cancel write. Join that
+    // delivery only while a Stop for this exact turn is still outstanding.
+    const delivery = [...this.stops.values()].find(s => s.delivery.owner === this.turn)?.delivery ??
+      {owner: this.turn, written: false};
+    this.stops.set(token, {delivery, acknowledged: false});
+    this.turn?.stopTokens.add(token);
     return token;
   }
+  /** SDK completion alone is not proof that its queued cancel reached the pipe. */
+  acknowledgeStop(token: number) {
+    const stop = this.stops.get(token);
+    if (!stop) return;
+    stop.acknowledged = true;
+    if (stop.delivery.written) this.settleStop(token);
+  }
+  /** Credit only turns whose prompt preceded this cancel in the local wire queue. */
+  beginCancelWrite(sessionId: string): () => void {
+    const deliveries = new Set([...this.stops.values()]
+      .map(s => s.delivery)
+      // A queued new turn has an owner but no nativeSessionId yet. An old
+      // activeInterrupt may acknowledge its Stop without sending a new cancel;
+      // the old queued cancel must not discharge that new turn's deadline.
+      // Ownerless Stops cover restored approvals / blocked writes after turn end.
+      .filter(d => !d.owner || d.owner.nativeSessionId === sessionId));
+    return () => {
+      for (const delivery of deliveries) delivery.written = true;
+      for (const [token, stop] of this.stops)
+        if (stop.acknowledged && deliveries.has(stop.delivery)) this.settleStop(token);
+    };
+  }
+  /** Rejection or disposal may release a guard without a successful cancel write. */
   settleStop(token: number, rejected = false) {
-    const owner = this.stopOwners.get(token);
+    const owner = this.stops.get(token)?.delivery.owner;
     if (owner) {
       owner.stopTokens.delete(token);
       // Acceptance remains an intent to stop even after its delivery settles.
       // Rejection rolls back only this token, on the captured original turn.
       if (!rejected) owner.canceled = true;
-      this.stopOwners.delete(token);
     }
+    this.stops.delete(token);
     this.activity.settleStop(token, rejected ? "rejected" : "settled");
+  }
+  dispose() {
+    // Preserve turn diagnostics until the SDK's late terminal events arrive.
+    this.stops.clear();
+    this.activity.clear();
   }
   endTurn(turnId: string, completed = true) {
     if (this.turn?.turnId !== turnId) return;
@@ -310,13 +348,18 @@ export class Watch {
         // from a prompt's stop reason, which may coexist with other active work.
       }
     }
-    if (m.method === "session/request_permission" && sid && id !== undefined) {
+    // Both methods wait for user input. Track wire IDs, not toolCallId: several
+    // forms can belong to one tool. The SDK owns validation/card mapping; even a
+    // declined/unsupported session-scoped form stays guarded until its wire reply.
+    // The shared reply/Stop paths above also settle JSON-RPC errors from older SDKs.
+    if ((m.method === "session/request_permission" || m.method === "elicitation/create") &&
+        sid && id !== undefined) {
       const s = this.session(sid);
       s.approvals.add(id);
       // Permission requests can be the only frame carrying daemon/launcher input.
       // Retain that safety evidence even if the SDK auto-approves immediately.
       const tool = record(p.toolCall);
-      if (!s.replay && typeof tool.toolCallId === "string") {
+      if (m.method === "session/request_permission" && !s.replay && typeof tool.toolCallId === "string") {
         const name = typeof tool.name === "string" ? tool.name :
           (typeof tool.title === "string" && ["run_command", "invoke_subagent", "schedule"].includes(tool.title) ? tool.title : undefined);
         const kind = typeof tool.kind === "string" ? tool.kind : undefined;

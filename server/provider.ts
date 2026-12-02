@@ -17,6 +17,7 @@ import { vendor, options } from "./vendor";
 import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
+import { getCatalogCacheKey } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
@@ -48,6 +49,7 @@ export function provider(
     icon: "icon.svg",
     description: "Reuses official CLI sign-in and configuration; optional SSE stall auto-recovery (off by default, configurable in plugin settings).",
     command: ["agy", "acp", "--disable-telemetry"],
+    getCatalogCacheKey,
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity",
     installation: {
       installUrl: "https://antigravity.google/docs/getting-started?tab=cli",
@@ -152,11 +154,12 @@ export function provider(
       // Stop IDs. Reserve before dispatch to reject collisions in either order.
       const requests = new Map<string, RequestState>();
       const stops = new Map<string, { transport: OwnedTransport; token: number }>();
-      const settleStop = (id: string, rejected = false) => {
+      const settleStop = (id: string, phase: "acknowledged" | "rejected" | "disposed" = "acknowledged") => {
         const stop = stops.get(id);
         if (!stop) return;
         stops.delete(id);
-        stop.transport.watch.settleStop(stop.token, rejected);
+        if (phase === "acknowledged") stop.transport.watch.acknowledgeStop(stop.token);
+        else stop.transport.watch.settleStop(stop.token, phase === "rejected");
       };
       // send() acknowledges admission, not execution. prompt_result settles
       // each queued request, including failures reported asynchronously.
@@ -258,7 +261,7 @@ export function provider(
           void transport.finished.then(() => {
             owned.delete(transport);
             for (const [id, stop] of stops)
-              if (stop.transport === transport) settleStop(id);
+              if (stop.transport === transport) settleStop(id, "disposed");
             // SDK terminal events may arrive after process cleanup. Keep its Watch
             // until session.closed/reopen so the terminal turn diagnostic survives.
           });
@@ -389,7 +392,7 @@ export function provider(
           const rollbackStop = () => {
             if (requestId !== undefined && requests.get(requestId) === reservation)
               requests.delete(requestId);
-            if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, true);
+            if (stopId !== undefined && stops.get(stopId) === stopEntry) settleStop(stopId, "rejected");
           };
           const replacement = input.type === "session.prompt" && input.prompt.delivery !== "steer"
             ? { sessionId: input.sessionId, id: input.prompt.clientMessageId } : undefined;

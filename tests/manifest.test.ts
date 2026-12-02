@@ -17,6 +17,7 @@ test("manifest icon and listing media assets exist inside the plugin directory",
   assert.ok(existsSync(new URL(`../${manifest.icon}`, import.meta.url)));
   assert.deepEqual(manifest.media, [
     "assets/settings-screen.png",
+    "assets/plan-quota-usage.png",
     "assets/sse-stall-recovery.png",
   ]);
   for (const asset of manifest.media as string[]) {

@@ -1,17 +1,19 @@
-import test from "node:test";
+import test, { describe } from "node:test";
 import assert from "node:assert/strict";
 import { Watch } from "../server/watch.ts";
 import type { AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 
+for (const method of ["session/request_permission", "elicitation/create"]) describe(method, () => {
 const make = () => new Watch({ startup: 90, cancel: 5 });
 const frame = (w: Watch, direction: "in" | "out", message: object, at: number) =>
   w.observe(direction, { jsonrpc: "2.0", ...message } as AcpStreamMessage, at);
 const approval = (w: Watch, id: string, at: number, sessionId = "s") =>
-  frame(w, "in", { id, method: "session/request_permission", params: { sessionId } }, at);
+  frame(w, "in", { id, method, params: { sessionId, ...(method === "elicitation/create" ? {mode: "form"} : {}) } }, at);
 const stop = (w: Watch, at: number, sessionId = "s") =>
   frame(w, "out", { method: "session/cancel", params: { sessionId } }, at);
 const answer = (w: Watch, id: string, at: number) =>
-  frame(w, "out", { id, result: { outcome: { outcome: "cancelled" } } }, at);
+  frame(w, "out", { id, result: method === "elicitation/create"
+    ? {action: "cancel"} : { outcome: { outcome: "cancelled" } } }, at);
 
 test("restored approval without active prompt has a bounded Stop", () => {
   const w = make();
@@ -90,4 +92,5 @@ test("clock rollback rebases approval cancellation", () => {
   w.resume(100, 10002);
   assert.deepEqual(w.check(104), {});
   assert.match(w.check(105).failure!, /cancel/i);
+});
 });

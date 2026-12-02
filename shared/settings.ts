@@ -1,6 +1,23 @@
 import { defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
+export const USAGE_QUOTA_DEFAULTS = {
+  enabled: true,
+} as const;
+
+export const usageQuotaSettingsSchema = z.object({
+  enabled: z.boolean().default(USAGE_QUOTA_DEFAULTS.enabled),
+});
+
+export type UsageQuotaSettings = z.output<typeof usageQuotaSettingsSchema>;
+
+export const usageQuotaSettings = defineSettings({
+  id: "usage-quota",
+  scope: "host",
+  version: 1,
+  schema: usageQuotaSettingsSchema,
+});
+
 export const STALL_RECOVERY_DEFAULTS = {
   enabled: false,
   stallTimeoutSeconds: 300,

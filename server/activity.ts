@@ -18,6 +18,7 @@ export class Activity {
   }
   end() { this.live = undefined; }
   get lastActivityAt() { return this.live?.last; }
+  get hasPendingWrite() { return this.pending !== undefined; }
   requestStop(now: number): number {
     const token = ++this.sequence;
     this.stops.set(token, {at: now, turnId: this.live?.turnId});

@@ -1,5 +1,6 @@
 import {
   type PluginSurfaceProps,
+  type SettingsState,
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
@@ -24,9 +25,12 @@ import {
   STALL_TIMEOUT_SECONDS_MIN,
   type ParseIntResult,
   type StallRecoverySettings,
+  type stallRecoverySettingsSchema,
+  type usageQuotaSettingsSchema,
   parseMaxContinuations,
   parseStallTimeoutSeconds,
   stallRecoverySettings,
+  usageQuotaSettings,
 } from "../shared/settings";
 import { messages } from "./messages";
 
@@ -96,6 +100,133 @@ function SaveErrorBanner({
           {reloadLabel}
         </Text>
       </Pressable>
+    </View>
+  );
+}
+
+interface UsageQuotaSectionProps extends PluginSurfaceProps {
+  settings: SettingsState<typeof usageQuotaSettingsSchema>;
+}
+
+function UsageQuotaSection({ theme, layout, settings }: UsageQuotaSectionProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  const footerStyle = useMemo(
+    () => ({
+      color: theme.colors.foregroundMuted,
+      fontSize: 12,
+      lineHeight: 18,
+    }),
+    [theme.colors.foregroundMuted],
+  );
+
+  if (settings.status === "loading") {
+    return (
+      <SettingsSection title={t("usageSectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "error") {
+    return (
+      <SettingsSection title={t("usageSectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("loadErrorTitle")}
+            hint={settings.error}
+            actionLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reload()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "invalid") {
+    const handleResetDefaults = async () => {
+      const ok = await settings.reset();
+      if (ok) {
+        toast.show(t("resetDefaultsToast"), { variant: "success" });
+      }
+    };
+    return (
+      <View style={{ gap: layout.compact ? 12 : 16 }}>
+        <SettingsSection title={t("usageSectionTitle")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("invalidTitle")}
+              hint={`${t("invalidHint")} (${settings.error})`}
+              actionLabel={t("resetDefaultsButton")}
+              disabled={settings.saving}
+              onPress={() => void handleResetDefaults()}
+            />
+            <SettingsAction
+              label={t("reloadSavedLabel")}
+              hint={t("reloadSavedHint")}
+              actionLabel={t("reloadButton")}
+              disabled={settings.saving}
+              onPress={() => void settings.reload()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+        {settings.saveError ? (
+          <SaveErrorBanner
+            theme={theme}
+            layout={layout}
+            locale={locale}
+            title={t("resetErrorTitle")}
+            error={settings.saveError}
+            reloadLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onReload={() => void settings.reload()}
+          />
+        ) : null}
+      </View>
+    );
+  }
+
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const ok = await settings.save({ enabled: nextEnabled }, settings.revision);
+    if (ok) {
+      toast.show(nextEnabled ? t("usageEnabledToast") : t("usageDisabledToast"), {
+        variant: "success",
+      });
+    }
+  };
+
+  return (
+    <View style={{ gap: layout.compact ? 12 : 16 }}>
+      <SettingsSection title={t("usageSectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("usageEnableLabel")}
+            hint={t("usageEnableHint")}
+            value={settings.values.enabled}
+            disabled={settings.saving}
+            onValueChange={(next) => void handleToggleEnabled(next)}
+          />
+        </SettingsCard>
+      </SettingsSection>
+
+      {settings.saveError ? (
+        <SaveErrorBanner
+          theme={theme}
+          layout={layout}
+          locale={locale}
+          title={t("saveErrorTitle")}
+          error={settings.saveError}
+          reloadLabel={t("reloadButton")}
+          disabled={settings.saving}
+          onReload={() => void settings.reload()}
+        />
+      ) : null}
+
+      <Text accessibilityLanguage={locale} style={footerStyle}>
+        {t("usageFooterNote")}
+      </Text>
     </View>
   );
 }
@@ -389,13 +520,20 @@ function ReadySettingsView({
   );
 }
 
-export function StallRecoverySettingsScreen(props: PluginSurfaceProps) {
+interface StallRecoverySectionProps extends PluginSurfaceProps {
+  settings: SettingsState<typeof stallRecoverySettingsSchema>;
+}
+
+function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps) {
   const { t, locale } = useTranslation(messages);
   const toast = useToast();
-  const settings = useSettings(stallRecoverySettings);
 
   if (settings.status === "loading") {
-    return <Loading />;
+    return (
+      <SettingsSection title={t("sectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
   }
 
   if (settings.status === "error") {
@@ -469,3 +607,21 @@ export function StallRecoverySettingsScreen(props: PluginSurfaceProps) {
     />
   );
 }
+
+export function PluginSettingsScreen(props: PluginSurfaceProps) {
+  const usageSettings = useSettings(usageQuotaSettings);
+  const recoverySettings = useSettings(stallRecoverySettings);
+
+  if (usageSettings.status === "loading" && recoverySettings.status === "loading") {
+    return <Loading />;
+  }
+
+  return (
+    <View style={{ gap: props.layout.compact ? 16 : 24 }}>
+      <UsageQuotaSection {...props} settings={usageSettings} />
+      <StallRecoverySection {...props} settings={recoverySettings} />
+    </View>
+  );
+}
+
+export const StallRecoverySettingsScreen = PluginSettingsScreen;

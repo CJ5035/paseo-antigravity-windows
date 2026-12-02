@@ -15,6 +15,52 @@ if (process.argv.includes("--version")) {
   console.log(process.env.CLI_VERSION ?? "1.5.15");
   process.exit(0);
 }
+if (process.argv.includes("/usage")) {
+  console.log(
+    JSON.stringify({
+      status: "SUCCESS",
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                {
+                  id: "gemini-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 0.52,
+                  reset_time: "2026-12-03T08:17:40Z",
+                },
+                {
+                  id: "gemini-5h",
+                  name: "Five Hour Limit Remaining",
+                  window: "5h",
+                  remaining_fraction: 0.75,
+                  reset_time: "2026-12-01T09:26:29Z",
+                },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                {
+                  id: "3p-weekly",
+                  name: "Weekly Limit Remaining",
+                  window: "weekly",
+                  remaining_fraction: 1,
+                  reset_time: "1970-01-01T00:00:00Z",
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }),
+  );
+  process.exit(0);
+}
 let pending;
 readline.createInterface({ input: process.stdin }).on("line", (line) => {
   const m = JSON.parse(line),

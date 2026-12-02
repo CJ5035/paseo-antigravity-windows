@@ -186,7 +186,7 @@ export function createTransport(
       // from this owned, out-of-band close path before waiting for process reap.
       rejectPendingWrite?.();
       child.stdin.destroy();
-      watch.activity.clear();
+      watch.dispose();
       if (process.platform === "win32") {
         if (child.stdout.isPaused()) child.stdout.resume();
         if (rootExited() && hasOpenPipes()) {
@@ -399,6 +399,10 @@ export function createTransport(
         loadBoundary.outgoing(frame);
         watch.observe("out", frame, Date.now());
         const seq = watch.activity.writeStart("method" in frame ? frame.method : undefined, Date.now());
+        const cancelWritten = "method" in frame && frame.method === "session/cancel" &&
+          "params" in frame && frame.params && typeof frame.params === "object" &&
+          "sessionId" in frame.params && typeof frame.params.sessionId === "string"
+          ? watch.beginCancelWrite(frame.params.sessionId) : undefined;
         return new Promise<void>((resolve, reject) => {
           let settled = false;
           const complete = (error?: Error | null) => {
@@ -406,6 +410,9 @@ export function createTransport(
             settled = true;
             rejectPendingWrite = undefined;
             watch.activity.writeEnd(seq, !error, Date.now());
+            // A successful local write is not a CLI acknowledgement, but prevents
+            // a premature SDK request.completed from hiding a blocked write queue.
+            if (!error && !closed) cancelWritten?.();
             if (error) reject(new Error(failure ?? "Antigravity connection is closed."));
             else resolve();
           };

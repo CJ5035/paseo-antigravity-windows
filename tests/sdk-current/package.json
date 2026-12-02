@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-question-sdk-tests",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@getpaseo/plugin": "0.18.2",
+    "@getpaseo/client": "0.18.2",
+    "@getpaseo/protocol": "0.18.2",
+    "react": "19.1.0",
+    "zod": "4.6.7"
+  }
+}

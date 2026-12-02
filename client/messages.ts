@@ -3,7 +3,15 @@ import { defineTranslations } from "@getpaseo/plugin/client";
 export const messages = defineTranslations({
   resources: {
     en: {
-      screenTitle: "SSE Stall Recovery",
+      screenTitle: "Settings",
+      usageSectionTitle: "Plan quota usage",
+      usageEnableLabel: "Show plan quota in Usage",
+      usageEnableHint:
+        "On by default. Queries quota on demand via the local official agy -p /usage CLI (permitted under Google Antigravity's updated Terms of Service, cached for 5 minutes by Paseo, and leaves no saved conversations). Turning off cancels in-flight queries, stops new calls, and omits the source from future discovery.",
+      usageEnabledToast: "Plan quota usage enabled.",
+      usageDisabledToast: "Plan quota usage disabled.",
+      usageFooterNote:
+        "Displayed under Host → Usage → Plan usage. Turning this off immediately cancels in-flight agy -p /usage calls and stops new queries without reloading; previously cached reports in Paseo may persist until refreshed or the 5-minute cache expires. Re-enabling busts disabled-state cache entries on the next discovery.",
       sectionTitle: "SSE stall auto-recovery",
       enableLabel: "Enable SSE stall auto-recovery",
       enableHint:
@@ -42,7 +50,15 @@ export const messages = defineTranslations({
       errRange: "Must be between {{min}} and {{max}}.",
     },
     "zh-CN": {
-      screenTitle: "SSE 静默恢复",
+      screenTitle: "设置",
+      usageSectionTitle: "套餐用量",
+      usageEnableLabel: "在“使用情况”中显示套餐用量",
+      usageEnableHint:
+        "默认开启。按需调用本机官方 agy -p /usage 查询配额（符合 Google Antigravity 最新服务条款，Paseo 自带 5 分钟缓存，不会产生会话记录）。关闭后立即取消在途查询、停止新调用，并从后续发现结果中移除。",
+      usageEnabledToast: "已开启套餐用量查询。",
+      usageDisabledToast: "已关闭套餐用量查询。",
+      usageFooterNote:
+        "展示位置在「主机 → 使用情况 → 套餐用量」。关闭后立即取消在途调用并停止新的 agy -p /usage 查询，无需重载插件；Paseo 已缓存的旧报告可能在手动刷新或 5 分钟缓存过期前短暂保留。重新开启会在下次发现时自动绕过关闭期间的缓存。",
       sectionTitle: "SSE 静默自动恢复",
       enableLabel: "开启 SSE 静默自动恢复",
       enableHint:

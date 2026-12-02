@@ -1,6 +1,6 @@
 # Better Paseo Antigravity
 
-A stability-first [Paseo](https://paseo.sh) plugin providing a hardened ACP provider (`better-paseo-antigravity`) for Google's official Antigravity CLI (`agy acp`).
+A stability-first [Paseo](https://paseo.sh) plugin providing a hardened ACP provider and plan-quota usage source (`better-paseo-antigravity`) for Google's official Antigravity CLI (`agy acp` / `agy -p /usage`).
 
 ## Built for Long-Session Reliability
 
@@ -12,7 +12,11 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 
 ![Better Paseo Antigravity plugin settings screen](./assets/settings-screen.png)
 
-*Optional SSE stall auto-recovery settings under Settings → Plugins → Better Paseo Antigravity (off by default; configurable timeout and retry limit when enabled).*
+*Plugin settings under Settings → Plugins → Better Paseo Antigravity: Plan quota usage toggle (on by default) and optional SSE stall auto-recovery (off by default, with configurable timeout and retry limit).*
+
+![Antigravity plan quota usage in Paseo](./assets/plan-quota-usage.png)
+
+*Antigravity plan-quota windows (Gemini and Claude/GPT weekly & 5h limits) under Host → Usage → Plan usage.*
 
 ![Guarded SSE stall auto-recovery in Paseo](./assets/sse-stall-recovery.png)
 
@@ -38,7 +42,7 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
   - Enforces a 5-second fallback deadline for canceled prompts, foreground tools and approvals, including restored approvals without an active turn.
   - Performs a time-bounded graceful ACP close (5-second grace), followed by platform-native cleanup:
     - **macOS / Linux**: detached POSIX process-group cleanup (`SIGTERM` with 1-second grace, then `SIGKILL`), handling `ESRCH` and `EPERM` races safely so exited leaders never cause infinite waits or stray signals.
-    - **Windows**: 3-phase process-tree cleanup within a 6-second default shutdown budget — (1) `stdin` EOF grace (300ms default, zero external spawns on clean exit), (2) `taskkill /T /F` (falling back to synchronous `process.kill(pid, "SIGKILL")` while the root stays alive), and (3) a read-only PowerShell `Get-CimInstance Win32_Process` orphan sweep with kernel-handle exit checks, `spawnedAt`/`rootExitedAt` PID-reuse guards, and per-hop monotonic creation-time validation.
+    - **Windows**: 3-phase process-tree cleanup within a 6-second default shutdown budget — (1) `stdin` EOF grace (300ms default), (2) `taskkill /T /F` with synchronous `process.kill(pid, "SIGKILL")` fallback while the root stays alive, and (3) a read-only PowerShell `Get-CimInstance Win32_Process` orphan sweep with PID-reuse guards and per-hop creation-time validation. Budgets use monotonic time; Phase 3 keeps wall-clock epoch timestamps for CIM comparisons.
 - **Cancel race and stale tool-call protection**
   - Ignores idle cancel requests so they cannot poison or kill a subsequent turn.
   - Keeps `session/load` history replay out of live tool-call tracking.
@@ -55,12 +59,18 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 - **EOF, EPIPE, and backpressure safety**
   - Flushes `StringDecoder` and parses trailing newline-free frames on EOF.
   - Avoids discarding queued replies on `EPIPE` and respects consumer backpressure without manufacturing premature EOF.
-- **Official ACP compatibility and provider diagnostics**
+- **Official ACP compatibility, provider diagnostics, and plan-quota reporting**
   - Reuses your existing `agy` login, config, and environment (`GEMINI_HOME`, `SSH_*`, and `BROWSER` are never overwritten), with case-insensitive environment lookup/merging on Windows.
-  - On Windows, supports direct `.exe` launches (`shell: false`, `windowsHide: true`) and `.cmd`/`.bat` wrappers via `ComSpec` (`/d /v:off /s /c`, double-escaped arguments, filtered `PATHEXT`-first resolution, no untrusted `cwd` fallback), and normalizes Windows drive/strict UNC paths and `file:///C:/...` URLs in `session/list` while leaving Win32 device/NT paths (`\\.\`, `\\?\`, `\\??\`) and percent-encoded UNC host/share paths untouched.
+  - On Windows, supports direct `.exe` launches (`shell: false`, `windowsHide: true`) and `.cmd`/`.bat` wrappers via `ComSpec`, with filtered `PATHEXT`-first resolution and Windows drive/UNC path normalization in `session/list`.
   - Keeps per-model thinking options, slash commands, skills, native/MCP tool-call mappings, and opt-in `Full access` mode.
-  - Restores real CLI version + ACP handshake diagnostics in provider status checks.
+  - Restores real CLI version + ACP handshake diagnostics in provider status checks and on-demand plan-quota reporting in **Host → Usage → Plan usage** via the official `agy -p /usage --output-format json` command (on by default, with a live toggle in **Settings → Plugins → Better Paseo Antigravity**).
   - Status probes share a ~95-second cold-start budget across version checking and handshake, and preserve recognized sign-in diagnostics without exposing authorization URLs.
+
+## Shared catalog discovery
+
+Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; actual session working directories are unchanged.
+
+This does not disable periodic refresh or delete historical empty conversations. External login/settings changes and same-path CLI updates still require Refresh or the next background refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
 
 ## Diagnosing a quiet session
 
@@ -75,7 +85,7 @@ The snapshot reports observed state, not a diagnosis of the model service:
 - `openPrompts === 0` while the turn remains active: the native prompt has returned, but the SDK may still be waiting for tools or other completion signals. A subsequent steer can increase this count again.
 - An existing empty/tool-only end notice means the turn ended without the expected final text, rather than necessarily still running.
 
-`[antigravity:stop]` logs track explicit Stop requests separately. Stop now has a local request-delivery fallback (5 seconds by default, plus timer scheduling), independent of the blocked write queue. Once the cancel reaches the transport, the existing per-target cancellation deadline still applies. These phases can overlap or run in sequence, followed by platform-native process cleanup; this is not a promise that every Stop finishes within exactly 5 seconds. Rejected and idle Stop requests must not arm a new deadline. A prompt still queued inside the SDK, with no started turn or observed cancellable work, remains outside this new guarantee.
+`[antigravity:stop]` logs track explicit Stop requests separately. Stop now has a local request-delivery fallback (5 seconds by default, plus timer scheduling), independent of the blocked write queue. SDK completion does not release this deadline until the cancel's local pipe write also succeeds; a completed native turn or a large blocked approval/form reply cannot bypass it. This does not prove that the CLI processed the cancel. Once the cancel reaches the transport, the existing per-target cancellation deadline still applies. These phases can overlap or run in sequence, followed by process-group cleanup; this is not a promise that every Stop finishes within exactly 5 seconds. Rejected and truly idle Stop requests must not arm a new deadline; a pending local write is still work even if the turn has ended. A prompt still queued inside the SDK, with no started turn or observed cancellable work, remains outside this new guarantee.
 
 Recovery has three safety gates:
 
@@ -93,7 +103,7 @@ Background guards have two scopes. Ordinary non-daemon background `run_command`,
 
 - **OS**: macOS, Linux, or Windows (pure TypeScript ESM with zero native dependencies; no Administrator or Developer Mode required)
 - **Paseo**: `>=0.17.3`
-- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host
+- **Antigravity CLI**: Official `agy` `>=1.5.15`, installed and signed in on the daemon host. Windows supports direct `.exe` launches and `.cmd`/`.bat` wrappers.
 
 ## Installation
 
@@ -124,34 +134,35 @@ paseo plugin update better-paseo-antigravity
 1. Create a new agent in Paseo and select **Better Paseo Antigravity** as the provider.
 2. Choose your model, thinking level, and permission mode (`Full access` is available as an opt-in mode and is not enabled by default).
 3. Existing sessions created with Paseo's built-in Antigravity provider are not automatically migrated.
-4. *(Optional)* Configure **SSE stall auto-recovery** in **Settings → Plugins → Better Paseo Antigravity**:
+4. *(Optional)* Configure plugin settings in **Settings → Plugins → Better Paseo Antigravity**:
+   - **Plan quota usage** (default: **On**): Shows Antigravity plan-quota windows (e.g., Gemini and Claude/GPT weekly and 5h limits) under **Host → Usage → Plan usage** using the local official `agy -p /usage --output-format json` command. Toggling off immediately cancels in-flight `agy -p /usage` runs, stops new calls, and omits the source from subsequent discovery without reloading the plugin (previously cached reports in Paseo may remain visible until refreshed or the 5-minute cache expires). Re-enabling advances the input generation so the next discovery fetches fresh quota instead of reusing a disabled-state cache entry.
    - **Enable SSE stall auto-recovery** (default: **Off**): Disabled by default so long silent thinking turns in High / Extra High mode are never prematurely canceled. Toggling saves immediately.
    - **Silence detection timeout (seconds)** (default: **300**, range **10–3600**): Shown when enabled. Counts only eligible silence with no foreground tools, approvals, replay, or observed unfinished background jobs. Increase further (e.g. `450–600`) for longer Extra High thinking turns.
    - **Maximum continuation retries** (default: **3**, range **0–10**): Shown when enabled. Permits up to this many deduplicated continuations per user round with exponential backoff (`2s -> 4s -> 8s`) when substantive progress occurs; zero-progress retries circuit-break immediately. Set to `0` to auto-cancel without continuing.
    - **Apply parameters**: Changes are stored per daemon host and apply immediately to active and new sessions without reloading the plugin, with explicit **Save changes**, **Reset defaults (300s / 3)**, and cross-client conflict reload.
 
-## Important: Quota queries removed in v0.4.0
+## Plan-Quota Usage & Terms of Service (`v0.7.0`)
 
-> **Breaking change (account safety & ToS compliance):** Starting in `v0.4.0`, this plugin no longer provides a plan-quota usage source and no longer executes `agy -p /usage`.
+In `v0.4.0`, plan-quota queries were removed because Google Antigravity's earlier Terms of Service wording was ambiguous about headless CLI invocation. On December 1, 2026, Google updated the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) to explicitly permit running the unmodified official Antigravity harness through its supported interfaces—including wrapping it with a third-party UI via ACP and running the Antigravity CLI in headless mode—and confirmed that any Antigravity terms enforcement affects only Antigravity access with an appeal path rather than the broader Google account.
 
-Google's Antigravity team has clarified that external clients are only supported through the official ACP protocol, and that wrapping or polling `agy -p` inside third-party tools or background loops violates the Antigravity Terms of Service and can result in account flags or suspension. To protect user accounts, plan-quota queries have been completely removed with no interactive, PTY, or private-API fallback.
+Starting in `v0.7.0`, plan-quota reporting is restored under **Host → Usage → Plan usage**:
 
-- **If you are on `v0.3.x`**, please update to `v0.4.0` (`paseo plugin update better-paseo-antigravity`) to stop background `agy -p /usage` calls.
-- **What still works**: Only the hardened ACP provider (`agy acp`), CLI version checks, and ACP handshake diagnostics remain.
-- **How to check quota manually**: Run the official `agy` CLI interactively in your own terminal and use `/usage`, or check inside the official Antigravity client.
-- **Future support**: Quota reporting will only be reconsidered if the official ACP protocol exposes a supported quota capability. Native ACP `usage_update` notifications remain part of the session protocol, not a separate account-quota query.
+- **How it works**: Runs the unmodified local official `agy -p /usage --output-format json` command on demand when Paseo queries usage (with Paseo's built-in 5-minute cache, a bounded 18-second timeout backed by platform-native process-tree cleanup, zero token consumption, and no saved conversation records created).
+- **Live toggle & fail-closed safety**: Enabled by default on a clean install via host-scoped `usage-quota` settings under **Settings → Plugins → Better Paseo Antigravity**. Turning it off immediately cancels in-flight runs, discards late results, stops new calls, and removes the source from subsequent discovery without reloading (previously cached host reports may persist until refreshed or the 5-minute TTL expires; re-enabling changes the input generation to bypass stale disabled-state cache entries). If the saved `usage-quota` settings file is corrupted or unreadable, the source fails closed and never runs `agy -p /usage` until settings are reloaded or reset.
+- **Privacy & boundaries**: Does not extract OAuth tokens, read private SQLite databases, or call private endpoints. Raw CLI stdout/stderr and credentials are never echoed in error diagnostics; custom ACP data-directory flags (`--app-data-dir`, `--gemini-dir`, `--cli_dir_name`) fail safely instead of querying the default account.
 
 ## Known Boundaries
 
 - Earlier than `agy 1.5.15` is unsupported; provider status and each new connection check the minimum version. `1.5.16` is recommended for its upstream subagent approval/question forwarding fix, but is not required.
-- Full access is an SDK auto-approval mode backed by native default, not native Auto. Ambiguous allow options (including repeated allow_always kinds) fall back to manual approval. The current SDK does not forward permission response message/updatedInput fields; free-text subagent answers are unsupported. Concurrent pending approvals with the same toolCallId in one native session may collide. Steering is available only in SDK-deferred turns, not necessarily while a native background prompt remains open.
+- Full access is an SDK auto-approval mode backed by native default, not native Auto. Ambiguous allow options (including repeated allow_always kinds) fall back to manual approval. Ordinary tool permission replies do not provide a general free-text answer channel; concurrent tool approvals sharing a toolCallId may collide. Steering is available only in SDK-deferred turns, not necessarily while a native background prompt remains open.
+- On Paseo `>=0.18.2`, the host ACP SDK maps supported `elicitation/create` forms to native question cards (single-select, multi-select and free text), including in Full access mode, which never auto-answers them. The plugin protects pending session-scoped forms from SSE stall recovery, tracks concurrent requests independently by wire ID, and restarts the silence window only after all pending input is answered. Unsupported schemas and URL-mode forms remain the SDK's responsibility. Older supported hosts do not gain question cards from this patch; the `0.17.3` development pin does not override the host's runtime SDK. The maintainer verified desktop question selection, cancellation and a six-minute pending-question wait with recovery enabled after reloading the latest plugin through the real `agy` CLI. Mobile question-card verification remains pending; see `VALIDATION.md` for the manual-test scope.
 - On restored-approval Stop timeout, the SDK releases permission promises and emits runtime failure. Actual host/UI dismissal has not been validated.
 - Commands remain executable; unknown command/skill names are left unclassified when ACP provides no provenance.
 - Does not create a custom OAuth flow, proxy, or credential store; sign in using the official `agy` CLI on the host.
 - Does not read private Antigravity SQLite databases, inboxes, or raw transcripts.
 - Never blindly replays the original user prompt. Only guarded SSE-stall cancellation can produce a distinct anti-duplication continuation (at most one per stall, up to 3 per user round with zero-progress circuit breaking); disconnects, user Stop, errors and non-`cancelled` endings cannot.
 - Existing notices remain in timeline history. Recovery adds explicit lifecycle notices, not periodic waiting reminders. Its output and terminal events use the SDK's normal timeline/turn machinery; real desktop/mobile UI validation remains pending.
-- On Windows, the plugin remains pure TypeScript with zero native addons or dynamic C# compilation (no Win32 Job Object): if an intermediate descendant process exits before the Phase 3 `Win32_Process` snapshot, deeper descendants cannot be linked back via a single `ParentProcessId` snapshot, and hard-killing the Paseo daemon itself does not auto-reap child processes. Windows child termination reports exit codes rather than POSIX signal names (`SIGTERM`/`SIGKILL`).
+- On Windows, the plugin remains pure TypeScript with zero native addons or dynamic C# compilation (no Win32 Job Object): if an intermediate descendant exits before the Phase 3 `Win32_Process` snapshot, deeper descendants cannot be linked back via a single `ParentProcessId` snapshot, and hard-killing the Paseo daemon itself does not auto-reap child processes. Windows child termination reports exit codes rather than POSIX signal names (`SIGTERM`/`SIGKILL`). Windows Paseo daemon install/reload, settings-screen rendering, question cards and real `agy -p /usage` quota display remain to be validated.
 - See [VALIDATION.md](./VALIDATION.md) for the test matrix and verification notes.
 
 ## Development
@@ -161,6 +172,16 @@ pnpm install
 pnpm typecheck
 pnpm test
 ```
+
+The baseline suite uses SDK `0.17.3`. Run the separate question-card suite against pinned SDK `0.18.2` with a local mock ACP CLI (no account or model calls):
+
+```bash
+pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts
+pnpm test:questions
+pnpm test:current
+```
+
+The isolated dependency tree avoids incompatible SDK peer versions. Its test-only module hook injects the newer public SDK into the actual plugin provider, as the host does; baseline dependencies are unchanged. `test:questions` runs question-card and Stop pressure scenarios; `test:current` runs the full regression suite plus question integrations against `0.18.2`. Newer SDKs strip unknown input fields, so the pressure suite uses a genuinely invalid known field there while retaining the baseline's rejection/rollback case. See `VALIDATION.md` for results and the Stop delivery fix found during review.
 
 ## License
 

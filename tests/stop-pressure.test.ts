@@ -3,7 +3,17 @@ import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
 import { provider } from "../server/provider.ts";
 import { createTransport } from "../server/transport.ts";
-import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
+import { ProviderInputSchema, type ProviderEvent } from "@getpaseo/plugin/server/provider";
+
+// Newer SDKs strip unknown fields. Keep the old rollback counterexample on the
+// baseline, but use a genuinely invalid known field on newer SDKs so the rest
+// of each pressure test still executes (rather than accepting an accidental Stop).
+const rejectsUnknown = !ProviderInputSchema.safeParse({
+  type: "session.interrupt", sessionId: "s", requestId: "probe", unexpected: true,
+}).success;
+const invalidStop = (requestId: string) => rejectsUnknown
+  ? {type: "session.interrupt", sessionId: "s", requestId, unexpected: true} as const
+  : {type: "session.interrupt", sessionId: "s", requestId: ""} as const;
 
 // A real pipe, real SDK and real Provider; only the upstream CLI is simulated.
 const fixture = `
@@ -72,7 +82,7 @@ for (const mode of ["blocked", "resume", "deferred"]) {
         await c.send({type:"session.configure",sessionId:"s",requestId:"shared",changes:{}});
       }
       // Invalid admission cannot arm a deadline, even with an existing transport.
-      await assert.rejects(c.send({type:"session.interrupt",sessionId:"s",requestId:"invalid-stop",unexpected:true} as never));
+      await assert.rejects(c.send(invalidStop("invalid-stop")));
       if (!resume) {
         await sleep(1100);
         assert.ok(!events.some(e=>e.type==="session.runtime_failed"),"rejected Stop must roll back");
@@ -125,7 +135,7 @@ test(`turn ending behind approval write (toolOnly=${toolOnly}, rejected=${reject
   const approval=await wait(e=>e.type==="session.permission");assert.ok(approval.type==="session.permission");
   await c.send({type:"session.permission",sessionId:"s",permissionId:approval.request.id,response:{behavior:"allow",selectedActionId:"x".repeat(4*1024*1024)}});
   await sleep(30);
-  if(rejected) await assert.rejects(c.send({type:"session.interrupt",sessionId:"s",requestId:"stop",unexpected:true} as never));
+  if(rejected) await assert.rejects(c.send(invalidStop("stop")));
   else await c.send({type:"session.interrupt",sessionId:"s",requestId:"stop"});
   const end=await wait(e=>e.type==="session.turn"&&e.state!=="started");
   if(toolOnly) assert.ok(events.some(e=>e.type==="timeline.item"&&e.item.type==="tool_call"&&e.item.status==="completed"));
@@ -138,7 +148,7 @@ test(`turn ending behind approval write (toolOnly=${toolOnly}, rejected=${reject
     const terminal=JSON.parse(log.mock.calls.find(c=>c.arguments[0]==="[antigravity:turn-end]")!.arguments[1] as string);
     assert.equal(terminal.canceled,false);
     const phases=log.mock.calls.filter(c=>c.arguments[0]==="[antigravity:stop]").map(c=>JSON.parse(c.arguments[1] as string).phase);
-    assert.deepEqual(phases,["requested","rejected"]);
+    assert.deepEqual(phases,rejectsUnknown ? ["requested","rejected"] : []);
     return;
   }
   const failure=await wait(e=>e.type==="session.runtime_failed");

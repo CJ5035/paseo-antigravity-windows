@@ -2,16 +2,16 @@
 
 ## 仓库用途
 
-Paseo 插件 `better-paseo-antigravity`（v0.6.0）：将 Google 官方 Antigravity CLI（`agy acp`）封装为强化的 ACP Provider，专注长会话可靠性（可靠取消、进程清理、休眠唤醒恢复、历史回放、真实错误诊断），并提供默认关闭、可在插件设置中开启的 SSE 静默自动恢复。纯 TypeScript ESM，零原生依赖。Git 管理（非 TFS）。
+Paseo 插件 `better-paseo-antigravity`（v0.7.1）：将 Google 官方 Antigravity CLI（`agy acp`）封装为强化的 ACP Provider 与套餐额度数据源，专注长会话可靠性（可靠取消、进程清理、休眠唤醒恢复、历史回放、真实错误诊断），并提供默认关闭、可在插件设置中开启的 SSE 静默自动恢复。纯 TypeScript ESM，零原生依赖。Git 管理（非 TFS）。
 
 ## 目录结构
 
-- `index.server.ts` — 服务端入口，注册 Provider 与 `stall-recovery` 设置；`index.client.tsx` — 客户端设置页入口
-- `server/` — 核心逻辑：`provider.ts`（注册/启动/恢复协调）、`transport.ts`（stdio 传输/背压/EOF）、`watch.ts`（turn/cancel/Stop/停滞资格状态机）、`recovery.ts`（SSE 停滞恢复协调器）、`background-tasks.ts`（后台任务保护）、`settings-store.ts`（设置持久化）、`process-group.ts`（POSIX 进程组与 Windows 进程树回收）、`vendor.ts`（保留官方 Paseo 适配器的 vendor 映射）、`session-cwd.ts`、`tool-calls.ts`、`tool-results.ts`、`load-boundary.ts`、`cli-version.ts`、`activity.ts`
+- `index.server.ts` — 服务端入口，注册 Provider、`stall-recovery` / `usage-quota` 设置与 UsageSource；`index.client.tsx` — 客户端设置页入口
+- `server/` — 核心逻辑：`provider.ts`（注册/启动/恢复协调）、`transport.ts`（stdio 传输/背压/EOF）、`watch.ts`（turn/cancel/Stop/停滞资格状态机）、`recovery.ts`（SSE 停滞恢复协调器）、`background-tasks.ts`（后台任务保护）、`settings-store.ts`（双设置持久化）、`usage.ts`（套餐额度查询）、`catalog-cache-key.ts`（catalog 共享身份）、`process-group.ts`（POSIX 进程组与 Windows 进程树回收）、`vendor.ts`、`session-cwd.ts`、`tool-calls.ts`、`tool-results.ts`、`load-boundary.ts`、`cli-version.ts`、`activity.ts`
 - `shared/` — 设置 schema 与默认值；`client/` — React Native 设置页与文案
-- `tests/` — `node:test` 测试（32 个文件、416 个用例，Windows 上跳过 2 个 POSIX 计时用例），全部使用 mock CLI 与本地子进程，不访问真实账号；含内联 mock CLI fixture（`String.raw` 注入的 JS 与 `fixture.mjs`）
+- `tests/` — `node:test` 测试（基线 548 个用例；SDK 0.18.2 全量 573 个），全部使用 mock CLI 与本地子进程，不访问真实账号；另有独立 `tests/sdk-current/`（SDK 0.18.2）用于问题卡片与 Stop 压力测试
 - `scripts/` — 已移除真实账号 live 脚本；仓库不再提供 `test:live`
-- `docs/` — 设计文档：`acp-stall-recovery.md`（历史停止兜底方案）、`sse-stall-recovery.md`（SSE 停滞恢复定版）、`superpowers/specs/`（Windows 支持设计稿，日期前缀命名）
+- `docs/` — 设计文档：`acp-stall-recovery.md`（历史停止兜底方案）、`sse-stall-recovery.md`（SSE 停滞恢复定版）、`catalog-discovery.md`（catalog 共享）、`superpowers/specs/`（Windows 支持设计稿）
 - `VALIDATION.md` — 每个版本的测试矩阵与验证记录，发布前必须更新
 
 ## 常用命令
@@ -20,6 +20,9 @@ Paseo 插件 `better-paseo-antigravity`（v0.6.0）：将 Google 官方 Antigrav
 pnpm install
 pnpm typecheck        # tsc --noEmit + tsc -p tsconfig.client.json --noEmit
 pnpm test             # node --import tsx --test --test-concurrency=4 tests/*.test.ts
+pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts
+pnpm test:questions   # SDK 0.18.2 问题卡片 + Stop 压力
+pnpm test:current     # SDK 0.18.2 全量回归
 git diff --check      # 提交前检查
 ```
 
@@ -42,7 +45,7 @@ git diff --check      # 提交前检查
 
 - **测试先行（红/绿）**：修复缺陷时先写能复现问题的失败测试，再修复使其通过；不将模拟通过写成真实事故已解决。
 - **测试不访问真实账户**；mock CLI 通过 fixture 注入，provider 支持依赖注入（`checkVersion`、limits 等测试选项）。
-- **依赖纪律**：`@getpaseo/plugin` 锁定 0.17.3（Paseo 兼容范围 `>=0.17.3`）；React / React Native 仅为客户端设置页的 devDependencies，不进入运行时依赖。不升级核心依赖、不新增运行时 npm 包、不引入原生模块或动态编译。
+- **依赖纪律**：`@getpaseo/plugin` 锁定 0.17.3（Paseo 兼容范围 `>=0.17.3`）；React / React Native 仅为客户端设置页的 devDependencies。`tests/sdk-current/` 独立锁定 0.18.2，仅用于测试，不进入根依赖。不升级核心依赖、不新增运行时 npm 包、不引入原生模块或动态编译。
 - **隐私边界**：插件自建日志仅使用显式 allowlist 标量字段；正文、思考、工具名/参数/结果、路径、原始 stderr、授权 URL 一律不得进入日志。未知 method 归类为 `other`。
 - **行为红线**：默认不自动重发 prompt、不因静默终止会话、不旁路写 stdin、不读私有会话数据库、不调用未文档化端点。**例外**：用户显式启用 `stall-recovery` 设置后，插件可按固定防重复提示进行有界续接（默认关闭，最多 0–10 次，默认 3），永不重发原始 prompt 或附件。详见 `TODO.md` 与 `docs/sse-stall-recovery.md`。
 - **vendor 映射**：`vendor.ts` 保留官方 Paseo 适配器的能力映射，不得削减；ACP 未提供溯源的命令名保持未分类，不猜测为 skill。
@@ -53,5 +56,6 @@ git diff --check      # 提交前检查
 
 - 触碰取消/停止/传输路径：先读 `docs/acp-stall-recovery.md` 的状态机与测试门槛，再读 `VALIDATION.md` 对应版本的边界声明。
 - 触碰停滞恢复/设置/后台保护：先读 `docs/sse-stall-recovery.md`，确认默认关闭、门禁、续接上限与隐私边界。
+- 触碰 catalog 共享：先读 `docs/catalog-discovery.md`，确认支持的命令形状与保守回退规则。
 - 版本发布或行为变更：同步更新 `README.md`、`OVERVIEW.md`（中英双语）、`VALIDATION.md`，测试计数与实际一致。
 - 描述可观察行为时不得过度承诺（如"Stop 恒定 5 秒内完成"），遵循现有文档的精确措辞风格。
