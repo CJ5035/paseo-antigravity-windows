@@ -5,11 +5,19 @@ import {
   isAgyCommandName,
 } from "../server/catalog-cache-key.ts";
 
-test("official agy command names include Windows launch shapes", () => {
-  for (const name of ["agy", "AGY.EXE", "agy.cmd", "agy.bat"])
+test("catalog sharing is limited to direct official commands", () => {
+  for (const name of ["agy", "AGY.EXE", "agy.exe"])
     assert.equal(isAgyCommandName(name), true, name);
-  for (const name of ["agy.bin", "not-agy.exe", "agy.exe.bak"])
+  for (const name of ["agy.cmd", "agy.bat", "AGY.CMD", "not-agy.exe", "agy.exe.bak"])
     assert.equal(isAgyCommandName(name), false, name);
+});
+
+test("getCatalogCacheKey rejects cmd and bat wrappers", async () => {
+  const base = process.platform === "win32" ? "C:\\tools" : "/opt/bin";
+  for (const name of ["agy.cmd", "agy.bat"]) {
+    const launch = { command: `${base}/${name}`, args: ["acp"], env: {} };
+    assert.equal(await getCatalogCacheKey({ scope: "global", launch }), undefined);
+  }
 });
 
 test("catalog identity accepts the Windows agy.exe launch shape", {

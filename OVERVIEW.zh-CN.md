@@ -18,7 +18,7 @@ Paseo 内置 Antigravity ACP Provider 的稳定性与健壮性增强版。插件
 
 ## 工作方式
 
-新建 Agent 时选择 Better Paseo Antigravity 即可使用。不会自动迁移由 Paseo 内置 Antigravity Provider 创建的既有会话。模型选择、思考档位、斜杠命令、技能、工具审批与会话恢复均继续基于 Paseo ACP SDK 工作。Full access 模式为可选模式，默认不开启。插件绝不盲目重发原始用户 prompt；仅在静默恢复门禁全部满足时，发送一条独立、可见的防重续接提示。断连、用户 Stop 和错误不会触发自动重试。
+新建 Agent 时选择 Better Paseo Antigravity 即可使用。不会自动迁移由 Paseo 内置 Antigravity Provider 创建的既有会话。模型选择、思考档位、斜杠命令、技能、工具审批与会话恢复均继续基于 Paseo ACP SDK 工作。Full access 模式为可选模式，默认不开启。插件绝不盲目重发原始用户 prompt；仅在静默恢复门禁全部满足时，发送一条独立、可见的防重续接提示。断连、用户 Stop 和错误不会触发自动重试。直接官方 `agy`/`agy.exe` 启动可跨 target 共享与 cwd 无关的 catalog；`.cmd`/`.bat` 包装脚本保持按 target 独立发现。
 
 ### 为什么需要 SSE 静默恢复
 

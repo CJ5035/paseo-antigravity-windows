@@ -7,6 +7,7 @@ import type {
   ProviderCatalog, ProviderCatalogOptions, ProviderConnection, ProviderEvent, ProviderLaunch,
 } from "@getpaseo/plugin/server/provider";
 import { provider } from "../server/provider.ts";
+import { getCatalogCacheKey } from "../server/catalog-cache-key.ts";
 
 // A disposable local executable named agy exercises the same launch shape as the
 // official CLI. No real agy, credentials, network, or saved conversations are used.
@@ -38,17 +39,21 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 });
 `;
 
-function fixture() {
+function fixture(options: { wrapper?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "catalog-probe-")));
   const script = join(root, "agy-fixture.cjs");
   writeFileSync(script, mock);
   let command: string;
-  if (process.platform === "win32") {
+  if (process.platform === "win32" || options.wrapper) {
     command = join(root, "agy.cmd");
-    writeFileSync(
-      command,
-      `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`,
-    );
+    if (process.platform === "win32") {
+      writeFileSync(
+        command,
+        `@echo off\r\n"${process.execPath}" "${script}" %*\r\n`,
+      );
+    } else {
+      writeFileSync(command, `#!${process.execPath}\n${mock}`, { mode: 0o755 });
+    }
   } else {
     command = join(root, "agy");
     writeFileSync(command, `#!${process.execPath}\n${mock}`, { mode: 0o755 });
@@ -139,7 +144,10 @@ function setup(t: test.TestContext) {
   return { f, h };
 }
 
-test("equivalent targets coalesce real SDK mock discovery, including subsequent refresh", { timeout: 20000 }, async t => {
+test("equivalent targets coalesce real SDK mock discovery, including subsequent refresh", {
+  skip: process.platform === "win32" ? "cmd wrapper is target-scoped on Windows" : false,
+  timeout: 20000,
+}, async t => {
   const { f, h } = setup(t);
   const initial = await Promise.all(f.targets.map(target => h.load(target)));
   initial.forEach(value => assert.deepEqual(value, initial[0]));
@@ -162,6 +170,26 @@ test("equivalent targets coalesce real SDK mock discovery, including subsequent 
   await h.load({ scope: "workspace", cwd: "/not-opened-because-cached" });
   assert.equal(f.rows().filter(r => r.method === "session/new").length, 3);
   assert.ok(!f.rows().some(r => r.method === "session/prompt"));
+});
+
+test("cmd wrapper retains target-scoped discovery", { timeout: 20000 }, async t => {
+  const f = fixture({ wrapper: true });
+  const h = host(f.launch);
+  t.after(async () => {
+    await h.close();
+    rmSync(f.root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  });
+
+  assert.equal(await getCatalogCacheKey({ scope: "global", launch: f.launch }), undefined);
+  assert.equal(
+    await getCatalogCacheKey({
+      scope: "global",
+      launch: { ...f.launch, env: { ...f.launch.env, HOME: "./relative" } },
+    }),
+    undefined,
+  );
+  await Promise.all(f.targets.map(target => h.load(target)));
+  assert.equal(f.rows().filter(r => r.method === "session/new").length, 4);
 });
 
 test("custom launch falls back and preserves each workspace's process and ACP cwd", { timeout: 20000 }, async t => {

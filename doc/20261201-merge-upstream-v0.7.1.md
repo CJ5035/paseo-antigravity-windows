@@ -49,7 +49,7 @@
 
 ### 2. `server/catalog-cache-key.ts`
 
-- Windows 命令名识别接受 `agy` / `agy.exe` / `agy.cmd` / `agy.bat`（大小写不敏感），避免 Windows 上永不共享 catalog。
+- Windows 命令名识别接受 `agy` / `agy.exe`（大小写不敏感）；`.cmd` / `.bat` 包装脚本保持 per-target 探测。
 - 新增 Windows 形状测试：`C:\...\agy.exe`、`USERPROFILE`、`PATH`。
 
 ### 3. 新测试的 POSIX 假设
@@ -99,7 +99,7 @@
   - Transport 保留 Windows 关闭/pipe 结算；采用上游 `watch.dispose()` 与 cancel-write 记录。
 - Windows 适配：
   - `server/usage.ts`：Windows `accountKey` 使用 `ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME`、大小写不敏感、`path.win32`、小写键；session env 用 `mergeEnv`；Windows 启动走 `prepareLaunch`（`.exe`/`.cmd`/`.bat`）；终止走 `stopProcessGroup` Windows 三阶段树清理。
-  - `server/catalog-cache-key.ts`：接受 `agy.exe`/`agy.cmd`/`agy.bat`；路径变量用 `getEnv` 大小写不敏感读取。
+  - `server/catalog-cache-key.ts`：仅接受 `agy`/`agy.exe`；`.cmd`/`.bat` wrapper 保持 target-scoped；路径变量用 `getEnv` 大小写不敏感读取。
   - 新增 `tests/usage-windows.test.ts`、`tests/catalog-windows.test.ts`。
   - `tests/catalog-discovery.test.ts`：Windows 使用 `.cmd` 包装与 `.cjs` mock，统一 close→rm 清理顺序，避免 cwd 锁定。
   - `tests/usage.test.ts`：Windows 跳过 execute-permission 断言；SIGTERM 断言改为 `exit 1`。

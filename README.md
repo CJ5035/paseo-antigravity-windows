@@ -68,7 +68,7 @@ Paseo's built-in Antigravity provider can run into reliability issues during rea
 
 ## Shared catalog discovery
 
-Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; actual session working directories are unchanged.
+Ordinary official `agy acp` launches now share Paseo's model/mode/thinking catalog across the global target and workspaces with the same executable, arguments and environment. This reduces repeated discovery sessions and cold starts during background refresh. Custom launch arguments, wrappers and known relative configuration paths conservatively keep per-workspace discovery; `.cmd`/`.bat` wrappers are not treated as the direct official binary and keep per-target discovery. Actual session working directories are unchanged.
 
 This does not disable periodic refresh or delete historical empty conversations. External login/settings changes and same-path CLI updates still require Refresh or the next background refresh. See [supported launch shapes, fallback rules and tests](./docs/catalog-discovery.md).
 

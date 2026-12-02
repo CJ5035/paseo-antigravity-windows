@@ -13,7 +13,9 @@ const switches = new Set([
   "--sandbox",
   "--dangerously-skip-permissions",
 ]);
-const agyCommandNames = new Set(["agy", "agy.exe", "agy.cmd", "agy.bat"]);
+// Only direct official binaries are known to have a cwd-independent catalog.
+// `.cmd`/`.bat` are wrappers, not the direct official binary; keep them target-scoped.
+const agyCommandNames = new Set(["agy", "agy.exe"]);
 
 export function isAgyCommandName(name: string): boolean {
   return agyCommandNames.has(name.toLowerCase());

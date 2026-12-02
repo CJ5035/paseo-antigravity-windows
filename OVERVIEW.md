@@ -18,7 +18,7 @@ Both providers run the official `agy acp` CLI on top of Paseo's ACP SDK and shar
 
 ## How it works
 
-Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a guarded stall cancellation may start a separate, visible continuation prompt (at most one per stall, up to 3 per user round with zero-progress circuit breaking); disconnects, user Stop and errors do not trigger retries.
+Select Better Paseo Antigravity when creating a new agent. Existing sessions created with the built-in Antigravity provider are not migrated. Models, thinking options, slash commands, skills, tool approvals, and session resume continue to use the Paseo ACP SDK. Full access mode is opt-in and disabled by default. The original user prompt is never automatically replayed. Only a guarded stall cancellation may start a separate, visible continuation prompt (at most one per stall, up to 3 per user round with zero-progress circuit breaking); disconnects, user Stop and errors do not trigger retries. Direct official `agy`/`agy.exe` launches may share a cwd-independent catalog across targets; `.cmd`/`.bat` wrappers keep per-target discovery.
 
 ### Why SSE recovery is needed
 

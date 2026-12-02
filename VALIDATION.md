@@ -5,15 +5,15 @@
 - Environment: Windows 11 (`Microsoft Windows NT 10.0.26300.0`, `x64`), Node.js `v22.23.4`, root SDK `@getpaseo/plugin` pinned at `0.17.3`; `tests/sdk-current` pins `0.18.2` for question-card tests.
 - Integrated upstream v0.6.1–v0.7.1: ACP elicitation question cards and Stop-delivery fixes, restored plan-quota usage source (default on, live toggle), shared catalog discovery, and associated tests/docs.
 - Windows support retained: 3-phase process-tree cleanup, monotonic cleanup budget with wall-clock Phase 3 timestamps, `.exe`/`.cmd`/`.bat` launch resolution, case-insensitive env merging, Windows path normalization.
-- Windows adaptations for new features: quota account keys use `ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME`, case-insensitive lookup and lowercased Windows paths; quota child cleanup uses Windows process-tree cleanup; catalog cache identity accepts `agy.exe`/`agy.cmd`/`agy.bat`; POSIX-only signal-ignore tests are skipped on `win32` with the gap recorded below.
+- Windows adaptations for new features: quota account keys use `ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME`, case-insensitive lookup and lowercased Windows paths; quota child cleanup uses Windows process-tree cleanup; catalog cache identity accepts `agy`/`agy.exe` only; `.cmd`/`.bat` wrappers retain target-scoped discovery. Windows `.cmd` usage success path is covered by a mock CLI test. POSIX-only signal-ignore tests are skipped on `win32` with the gap recorded below.
 - Test safety: `pnpm test`, `test:questions` and `test:current` use local mock ACP subprocesses and injected clocks only, never a real Google account. `test:live` and `scripts/live*.ts` remain removed.
 - Automated checks (verified on Windows 11 `x64` / Node.js `v22.23.4` after resolving the upstream v0.7.1 merge):
   - `pnpm install` and `pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts`: pass.
   - `pnpm typecheck`: pass (server `tsc --noEmit` + `tsconfig.client.json --noEmit`).
-  - `pnpm test` (baseline SDK `0.17.3`): `548` tests, `546` passed, `0` failed, `2` skipped.
+  - `pnpm test` (baseline SDK `0.17.3`): `551` tests, `548` passed, `0` failed, `3` skipped.
   - `pnpm test:questions` (SDK `0.18.2`): `33/33` passed, no skips/cancellations.
-  - `pnpm test:current` (SDK `0.18.2` full suite): `573` tests, `571` passed, `0` failed, `2` skipped.
-  - 3× repeat of timing/recovery/usage/catalog suites (`process-group`, `transport`, `status`, `lifecycle`, `usage`, `usage-windows`, `stall-watch`, `stall-recovery`, `recovery-state`, `catalog-discovery`): each run `292` tests, `290` passed, `0` failed, `2` skipped.
+  - `pnpm test:current` (SDK `0.18.2` full suite): `576` tests, `573` passed, `0` failed, `3` skipped.
+  - 3× repeat of catalog/usage suites (`catalog-cache-key`, `catalog-windows`, `catalog-discovery`, `usage`, `usage-windows`): each run `99` tests, `98` passed, `0` failed, `1` skipped.
   - `git diff --check` / `git diff --cached --check`: pass.
 - Manual/unverified on Windows: Paseo client settings screen (usage + recovery), settings persistence, plugin media assets, real `agy -p /usage` quota display, question-card UI, real background-task output shapes, recovery-failure tree cleanup, physical sleep/wake.
 - Known Windows boundaries: no Win32 Job Object; a multi-hop orphan whose intermediate parent exits before the Phase 3 CIM snapshot cannot be linked; hard-killing the daemon does not auto-reap children; child termination reports exit codes rather than POSIX signals.
