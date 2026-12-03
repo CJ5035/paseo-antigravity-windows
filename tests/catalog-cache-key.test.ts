@@ -122,13 +122,11 @@ for (const name of [
 
 for (const name of ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"]) {
   test(`${name} checks every path-list entry, including empty entries`, async () => {
-    const sep = delimiter;
-    const abs = "/absolute";
-    const other = "/other";
-    for (const value of ["", ".", "relative", `${abs}${sep}relative`,
-      `${abs}${sep}`, `${sep}${abs}`, `${abs}${sep}${sep}${other}`])
+    // Entries are split on the platform delimiter, as the code under test does.
+    const d = delimiter;
+    for (const value of ["", ".", "relative", `/absolute${d}relative`, `/absolute${d}`, `${d}/absolute`, `/absolute${d}${d}/other`])
       assert.equal(await key({ env: { ...launch.env, [name]: value } }), undefined);
-    assert.match((await key({ env: { ...launch.env, [name]: `${abs}${sep}${other}` } }))!, /^v1:[a-f0-9]{64}$/);
+    assert.match((await key({ env: { ...launch.env, [name]: `/absolute${d}/other` } }))!, /^v1:[a-f0-9]{64}$/);
     const env = { ...launch.env };
     delete env[name];
     assert.match((await key({ env }))!, /^v1:[a-f0-9]{64}$/);

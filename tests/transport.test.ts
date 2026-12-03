@@ -61,10 +61,19 @@ test("closing is idempotent and kills a SIGTERM-ignoring process", async () => {
   await sleep(50);
   assert.equal(alive(t.pid!), false);
 });
-test("cleanup owns descendants even after the launcher exits", async () => {
-  const t = make(
-    `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:['ignore','inherit','inherit'],detached:process.platform==='win32',windowsHide:true});console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{pid:c.pid}}));setTimeout(()=>process.exit(0),60);`,
-  );
+test(
+  "cleanup owns descendants even after the launcher exits",
+  // POSIX only: this asserts the detached grandchild survives independently of the
+  // launcher's exit until an explicit close() reaps its process group. On Windows the
+  // CLI runs inside a Job Object (server/windows-job.ts) with KILL_ON_JOB_CLOSE, so the
+  // grandchild dies the instant the launcher process exits — before this test's own
+  // sleep(120) check. That equivalent behavior is covered by
+  // "Windows job: grandchild dies (launcher exits first)" in tests/windows-job.test.ts.
+  { skip: process.platform === "win32" ? "Windows: Job Object kills the grandchild when the launcher exits, see windows-job.test.ts" : false },
+  async () => {
+    const t = make(
+      `const {spawn}=require('node:child_process');const c=spawn(process.execPath,['-e',"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)"],{stdio:['ignore','inherit','inherit'],detached:process.platform==='win32',windowsHide:true});console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{pid:c.pid}}));setTimeout(()=>process.exit(0),60);`,
+    );
   const m = await t.stream.readable.getReader().read();
   const pid = (m.value as { result: { pid: number } }).result.pid;
   try {
@@ -95,7 +104,8 @@ test("cancel stream alone cleans up child", async () => {
   assert.equal(alive(t.pid!), false);
 });
 test("native cwd and environment are preserved", async () => {
-  const expectedCwd = realpathSync.native(tmpdir());
+  // Canonical form, so the child's process.cwd() matches (macOS /tmp is /private/tmp).
+  const cwd = realpathSync.native(tmpdir());
   const t = createTransport(
     {
       command: process.execPath,
@@ -105,13 +115,13 @@ test("native cwd and environment are preserved", async () => {
       ],
       env: { AUDIT_A: "launch", GEMINI_HOME: "/fixture-original" },
     },
-    { cwd: expectedCwd, env: { AUDIT_A: "session" } },
+    { cwd, env: { AUDIT_A: "session" } },
     () => {},
   );
   try {
     const m = await t.stream.readable.getReader().read();
     assert.deepEqual((m.value as { result: unknown }).result, {
-      cwd: expectedCwd,
+      cwd,
       a: "session",
       home: "/fixture-original",
     });

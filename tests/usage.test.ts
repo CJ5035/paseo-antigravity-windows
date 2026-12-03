@@ -12,6 +12,7 @@ import {
 } from "../server/settings-store.ts";
 import { Usage } from "../server/usage.ts";
 import { cliVersion } from "../server/cli-version.ts";
+import { posixOnly } from "./platform.ts";
 import {
   USAGE_QUOTA_DEFAULTS,
   usageQuotaSettings,
@@ -806,16 +807,19 @@ test("a successful quota payload is not classified from incidental text", async 
   if (result.status === "available") assert.equal(result.windows[0]?.remainingPct, 75);
 });
 
-test("missing executable and execute permission have distinct diagnostics", async (t) => {
+test("missing executable has a distinct diagnostic", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "agy-usage-errors-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   await rejectsSafely(fetchCode("", join(directory, "missing")), /executable was not found/);
-  if (process.platform !== "win32") {
-    const denied = join(directory, "noexec");
-    await writeFile(denied, "#!/bin/sh\nexit 0\n");
-    await chmod(denied, 0o600);
-    await rejectsSafely(fetchCode("", denied), /execute permission/);
-  }
+});
+
+test("missing execute permission has a distinct diagnostic", posixOnly("Windows has no execute permission bit"), async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "agy-usage-errors-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const denied = join(directory, "noexec");
+  await writeFile(denied, "#!/bin/sh\nexit 0\n");
+  await chmod(denied, 0o600);
+  await rejectsSafely(fetchCode("", denied), /execute permission/);
 });
 
 for (const stream of ["stdout", "stderr"]) {

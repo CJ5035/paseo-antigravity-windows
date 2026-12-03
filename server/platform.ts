@@ -1,8 +1,15 @@
 import { spawn } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { execCommand } from "@getpaseo/plugin/server";
 import { stopProcessGroup } from "./process-group";
+import {
+  JOB_SETUP_FAILED,
+  JOB_START_FAILED,
+  prepareWindowsHelper,
+  windowsJobLaunch,
+} from "./windows-job";
 
 const DEFAULT_PATHEXT = [".com", ".exe", ".bat", ".cmd"];
 const LAUNCHABLE_EXTS = new Set(DEFAULT_PATHEXT);
@@ -218,27 +225,41 @@ export async function execLaunch(
     });
   }
   if (options.signal?.aborted) throw makeAbortError();
+  // Every exec-style caller (version check, installation inspection) launches
+  // through the Job Object helper, so prepare it before the first launch.
+  await prepareWindowsHelper();
 
   const normalizedEnv = mergeEnv(options.env, {}, "win32");
   const prepared = prepareLaunch(command, args, normalizedEnv, {
     cwd: options.cwd,
     platform: "win32",
   });
+  const run = windowsJobLaunch(prepared);
   const maxBuffer = options.maxBuffer ?? 1024 * 1024;
-  const spawnedAt = Date.now();
 
   return new Promise<{ stdout: string }>((resolve, reject) => {
-    const child = spawn(prepared.command, prepared.args, {
-      ...prepared.spawnOptions,
+    const child = spawn(run.command, [], {
       cwd: options.cwd,
-      env: normalizedEnv,
-      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...normalizedEnv, ...run.env },
+      windowsHide: true,
+      stdio: ["ignore", "ignore", "ignore", "pipe", "pipe", "pipe", "pipe"],
     });
+    const [, stdout, stderr, sentinel] = child.stdio.slice(3, 7) as [
+      Writable,
+      Readable,
+      Readable,
+      Readable,
+    ];
+    // CLI stdin (fd 3) is unused for exec-style launches; drop it once the run settles.
+    const cliStdin = child.stdio[3] as Writable;
+    let treeExited = false;
+    const exitedTree = () => {
+      treeExited = true;
+    };
+    sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
+
     let settled = false;
     let aborting = false;
-    let exitedAt: number | undefined;
-    let stdoutClosed = false;
-    let stderrClosed = false;
     let stdoutBytes = 0;
     let stderrBytes = 0;
     const stdoutChunks: Buffer[] = [];
@@ -248,32 +269,26 @@ export async function execLaunch(
       if (timer) clearTimeout(timer);
       options.signal?.removeEventListener("abort", onSignalAbort);
     };
-    const isOpen = (s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean }, flag: boolean) =>
-      !flag && !s.readableEnded && !s.destroyed;
-    const hasOpenPipes = () =>
-      isOpen(child.stdout, stdoutClosed) || isOpen(child.stderr, stderrClosed);
+    const destroyAll = () => {
+      cliStdin.destroy();
+      stdout.destroy();
+      stderr.destroy();
+      sentinel.destroy();
+    };
 
     const abortRun = (error: Error) => {
       if (settled || aborting) return;
       aborting = true;
       cleanupListeners();
       const finishAbort = () => {
-        child.stdout.destroy();
-        child.stderr.destroy();
+        destroyAll();
         if (!settled) {
           settled = true;
           reject(error);
         }
       };
-      void stopProcessGroup(child.pid, 0, {
-        spawnedAt,
-        rootExited: () =>
-          exitedAt !== undefined ||
-          child.exitCode !== null ||
-          child.signalCode !== null,
-        rootExitedAt: () => exitedAt,
-        hasOpenPipes,
-      }).then(finishAbort, finishAbort);
+      // Waits for the CLI to exit, not just the helper.
+      void stopProcessGroup(child.pid, 1000, () => treeExited).then(finishAbort, finishAbort);
     };
 
     const onSignalAbort = () => abortRun(makeAbortError());
@@ -287,23 +302,7 @@ export async function execLaunch(
       timer.unref();
     }
 
-    child.once("exit", () => {
-      exitedAt = Date.now();
-    });
-    child.stdout.once("end", () => {
-      stdoutClosed = true;
-    });
-    child.stdout.once("close", () => {
-      stdoutClosed = true;
-    });
-    child.stderr.once("end", () => {
-      stderrClosed = true;
-    });
-    child.stderr.once("close", () => {
-      stderrClosed = true;
-    });
-
-    child.stdout.on("data", (chunk: Buffer) => {
+    stdout.on("data", (chunk: Buffer) => {
       if (settled || aborting) return;
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > maxBuffer) {
@@ -312,7 +311,7 @@ export async function execLaunch(
       }
       stdoutChunks.push(chunk);
     });
-    child.stderr.on("data", (chunk: Buffer) => {
+    stderr.on("data", (chunk: Buffer) => {
       if (settled || aborting) return;
       stderrBytes += chunk.byteLength;
       if (stderrBytes > maxBuffer) {
@@ -324,13 +323,19 @@ export async function execLaunch(
       if (settled || aborting) return;
       settled = true;
       cleanupListeners();
+      destroyAll();
       reject(new Error("Command execution failed."));
     });
     child.once("close", (code, signalName) => {
       if (settled || aborting) return;
       settled = true;
       cleanupListeners();
-      if (code === 0 && signalName === null) {
+      destroyAll();
+      if (code === JOB_START_FAILED) {
+        reject(new Error(LAUNCH_NOT_FOUND_ERROR));
+      } else if (code === JOB_SETUP_FAILED) {
+        reject(new Error("Could not create a Windows Job Object; the CLI process tree cannot be managed."));
+      } else if (code === 0 && signalName === null) {
         resolve({ stdout: Buffer.concat(stdoutChunks).toString("utf8") });
       } else {
         reject(new Error("Command execution failed."));

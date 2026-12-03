@@ -6,6 +6,19 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { normalizeSessionCwd, normalizeSessionCwds } from "../server/session-cwd.ts";
 
+// CI runners may create symlinks; unprivileged Windows needs Developer Mode.
+const symlinks = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "agy-link-"));
+  try {
+    symlinkSync(dir, join(dir, "link"));
+    return {};
+  } catch {
+    return { skip: "symlink creation is not permitted here (Windows needs Developer Mode or admin)" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
 const filesystem = (probe: (path: string) => { isDirectory(): boolean }) => ({
   lstat: probe,
   stat: probe,
@@ -68,7 +81,7 @@ test("keeps missing paths and files instead of claiming they are directories", (
 });
 
 const linkType = process.platform === "win32" ? "junction" : undefined;
-test("does not canonicalize existing symlinks", (t) => {
+test("does not canonicalize existing symlinks", symlinks, (t) => {
   const { root, dir } = fixture(t);
   const actual = dir("target");
   const literalLink = join(root, "literal%20link");
@@ -88,7 +101,7 @@ test("does not canonicalize existing symlinks", (t) => {
   assert.equal(normalizeSessionCwd(join(root, "decoded%20link")), decodedLink);
 });
 
-test("preserves dangling literal symlinks instead of selecting another directory", (t) => {
+test("preserves dangling literal symlinks instead of selecting another directory", symlinks, (t) => {
   const { root, dir } = fixture(t);
   const original = join(root, "literal%20link");
   try {

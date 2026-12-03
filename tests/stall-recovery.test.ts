@@ -28,7 +28,9 @@ async function setup(
       env: {STALL_SCENARIO: scenario, TRACE_FILE: traceFile, PID_FILE: pidFile}}});
   const events: ProviderEvent[] = [];
   c.onEvent(e => events.push(e));
-  t.after(async () => {await c.close(); await rm(dir, {recursive: true, force: true});});
+  // close() is bounded by closeTimeoutMs above, so the CLI may still be exiting, and
+  // Windows cannot remove a live process's cwd: retry instead of racing it.
+  t.after(async () => {await c.close(); await rm(dir, {recursive: true, force: true, maxRetries: 20, retryDelay: 50});});
   const wait = async (predicate: (e: ProviderEvent) => boolean, from = 0) => {
     for (let i = 0; i < 500; i++) {
       const event = events.slice(from).find(predicate);

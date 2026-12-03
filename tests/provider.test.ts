@@ -66,7 +66,7 @@ test(
         check();
       });
     const config = {
-      cwd: tmpdir(),
+      cwd: tmpdir(), // must exist: "/tmp" is not a directory on every Windows drive
       env: { FIXTURE_SESSION_VALUE: "session-preserved" },
       mcpServers: {},
       settings: {},

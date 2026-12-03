@@ -25,9 +25,9 @@ export const vendor: AcpTransformer = {
   command(command) {
     return {
       ...command,
-      // ACP currently omits skill provenance. Preserve explicit metadata and
-      // leave unknown names unclassified rather than guessing they are skills.
-      kind: command.kind ?? (commands.has(command.name) ? "command" : undefined),
+      // ACP currently omits skill provenance. Match the official adapter's
+      // fallback so non-built-ins remain available in inline skill completion.
+      kind: command.kind ?? (commands.has(command.name) ? "command" : "skill"),
     };
   },
   toolCall: mapToolCall,

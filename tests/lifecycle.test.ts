@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
 import { provider } from "../server/provider.ts";
 import { options } from "../server/vendor.ts";
+import { posixOnly } from "./platform.ts";
 import type {
   ProviderEvent,
   ProviderSessionConfig,
@@ -238,7 +239,7 @@ for (const [text, reason] of [
 ] as const) {
   test(
     `SDK delivers specific runtime and turn failure: ${text}`,
-    { timeout: 5000 },
+    { ...(text === "signal-term" ? posixOnly("Windows has no signal exit status") : {}), timeout: 5000 },
     async () => {
       const h = await setup();
       try {

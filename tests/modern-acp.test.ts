@@ -6,12 +6,32 @@ import { Watch } from "../server/watch.ts";
 import { provider } from "../server/provider.ts";
 import { fileURLToPath } from "node:url";
 
-test("command classification preserves metadata and leaves unknown names neutral", () => {
-  const context = {sessionId:"s"};
-  assert.equal(vendor.command!({name:"swarm",description:""},context).kind,"command");
-  assert.equal(vendor.command!({name:"new-command",description:""},context).kind,undefined);
-  assert.equal(vendor.command!({name:"custom-skill",description:"",kind:"skill"},context).kind,"skill");
-  assert.equal(vendor.command!({name:"plan",description:"",kind:"skill"},context).kind,"skill");
+test("command classification keeps built-ins out of inline skill completion", () => {
+  const context = { sessionId: "s" };
+  for (const name of [
+    "goal", "compact", "schedule", "browser", "plan", "grill-me",
+    "teamwork", "learn", "boost", "swarm", "thinking",
+  ]) {
+    assert.equal(vendor.command!({ name, description: "" }, context).kind, "command", name);
+  }
+});
+
+test("command classification defaults non-built-ins to skills for inline completion", () => {
+  const context = { sessionId: "s" };
+  const command = { name: "custom-skill", description: "A custom skill", argumentHint: "<topic>" };
+  assert.deepEqual(vendor.command!(command, context), { ...command, kind: "skill" });
+  assert.equal(vendor.command!({ name: "new-command", description: "" }, context).kind, "skill");
+  assert.equal("kind" in command, false, "classification must not mutate the input");
+});
+
+test("command classification preserves explicit kinds over name-based defaults", () => {
+  const context = { sessionId: "s" };
+  for (const name of ["custom-skill", "plan"]) {
+    for (const kind of ["command", "skill"] as const) {
+      const command = { name, description: "Explicit metadata", kind, argumentHint: "<topic>" };
+      assert.deepEqual(vendor.command!(command, context), command);
+    }
+  }
 });
 
 test("load response is not held behind continuous live updates", { timeout: 5000 }, async () => {

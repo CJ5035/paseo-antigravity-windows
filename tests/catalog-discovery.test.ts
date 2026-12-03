@@ -8,6 +8,7 @@ import type {
 } from "@getpaseo/plugin/server/provider";
 import { provider } from "../server/provider.ts";
 import { getCatalogCacheKey } from "../server/catalog-cache-key.ts";
+import { posixOnly } from "./platform.ts";
 
 // A disposable local executable named agy exercises the same launch shape as the
 // official CLI. No real agy, credentials, network, or saved conversations are used.
@@ -39,6 +40,11 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
 });
 `;
 
+// The mock CLI is an executable shebang script named agy. Windows cannot execute it
+// directly, so it runs via a .cmd wrapper there, which no longer looks like the official
+// command; only the coalescing test depends on running the fixture directly.
+const shebangFixture = posixOnly("coalescing needs a directly executable command named agy");
+
 function fixture(options: { wrapper?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "catalog-probe-")));
   const script = join(root, "agy-fixture.cjs");
@@ -65,7 +71,8 @@ function fixture(options: { wrapper?: boolean } = {}) {
     mkdirSync(cwd);
     return cwd;
   });
-  const launch: ProviderLaunch = { command, args: ["acp", "--disable-telemetry"], env: { FIXTURE_LOG: log } };
+  const args = ["acp", "--disable-telemetry"], env = { FIXTURE_LOG: log };
+  const launch: ProviderLaunch = { command, args, env };
   const targets: ProviderCatalogOptions[] = [
     { scope: "global" }, ...workspaces.map(cwd => ({ scope: "workspace" as const, cwd })),
   ];
@@ -145,7 +152,7 @@ function setup(t: test.TestContext) {
 }
 
 test("equivalent targets coalesce real SDK mock discovery, including subsequent refresh", {
-  skip: process.platform === "win32" ? "cmd wrapper is target-scoped on Windows" : false,
+  ...shebangFixture,
   timeout: 20000,
 }, async t => {
   const { f, h } = setup(t);

@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { provider } from "../server/provider.ts";
+import { posixOnly } from "./platform.ts";
 import type { ProviderEvent } from "@getpaseo/plugin/server/provider";
 
 // Real OS pipe and SDK. A large free-text answer blocks stdin; the native turn
@@ -56,7 +57,9 @@ setInterval(()=>{},1000);
 `;
 
 for (const mode of ["blocked", "resume", "after-turn", "reused-id", "cross-turn"])
-  test(`SDK 0.18.2 Stop behind a 4MiB form answer (${mode})`, {timeout: 10000}, async t => {
+  test(`SDK 0.18.2 Stop behind a 4MiB form answer (${mode})`, {
+    // cross-turn resumes the fixture with SIGUSR1, which Windows does not have.
+    ...(mode === "cross-turn" ? posixOnly("resumes the fixture with SIGUSR1") : {}), timeout: 10000}, async t => {
     const log = t.mock.method(console, "log", () => {});
     const directory = await mkdtemp(join(tmpdir(), "agy-form-pressure-"));
     let close = async () => {};

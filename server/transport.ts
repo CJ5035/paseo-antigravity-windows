@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
 import type { AcpStream, AcpStreamMessage } from "@getpaseo/plugin/server/acp";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -7,6 +8,7 @@ import { mergeEnv, prepareLaunch, type PreparedLaunch } from "./platform";
 import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
 import { LoadBoundary } from "./load-boundary";
+import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
 
 export interface Context {
   cwd: string;
@@ -104,13 +106,42 @@ export function createTransport(
       },
     };
   }
-  const spawnedAt = Date.now();
-  const child = spawn(prepared.command, prepared.args, {
-    ...prepared.spawnOptions,
-    cwd: context.cwd,
-    env: mergedEnv,
-    stdio: "pipe",
-  });
+  const win = process.platform === "win32";
+  const run = win
+    ? windowsJobLaunch(prepared)
+    : { command: prepared.command, args: prepared.args, env: {} };
+  const child = spawn(
+    run.command,
+    run.args,
+    win
+      ? {
+          cwd: context.cwd,
+          env: { ...mergedEnv, ...run.env },
+          shell: false,
+          detached: false,
+          windowsHide: true,
+          // The CLI's pipes travel as fds 3-5 and the helper hands them over and
+          // drops its copies, so pipe closure behaves exactly like a direct spawn. fd 6 is
+          // a sentinel only the CLI inherits: its EOF means the CLI itself has exited.
+          stdio: ["ignore", "ignore", "ignore", "pipe", "pipe", "pipe", "pipe"],
+        }
+      : {
+          ...prepared.spawnOptions,
+          cwd: context.cwd,
+          env: { ...mergedEnv, ...run.env },
+          stdio: "pipe",
+        },
+  );
+  const [stdin, stdout, stderr, sentinel] = (
+    win ? child.stdio.slice(3, 7) : [child.stdin, child.stdout, child.stderr]
+  ) as [Writable, Readable, Readable, Readable?];
+  let treeExited = false;
+  if (sentinel) {
+    const exitedTree = () => {
+      treeExited = true;
+    };
+    sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
+  }
   const toolResults = new ToolResultMapper();
   const loadBoundary = new LoadBoundary();
   let boundaryPending = false;
@@ -134,23 +165,13 @@ export function createTransport(
     failure: string | undefined;
   let rejectPendingWrite: (() => void) | undefined;
   let groupClosing: Promise<string | undefined> | undefined;
-  let exitedAt: number | undefined;
   let drainDeferred = false;
-  const rootExited = () =>
-    exitedAt !== undefined ||
-    child.exitCode !== null ||
-    child.signalCode !== null;
   const isPipeOpen = (
     s: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
   ) => !s.readableEnded && !s.destroyed;
-  const hasOpenPipes = () => isPipeOpen(child.stdout) || isPipeOpen(child.stderr);
+  const hasOpenPipes = () => isPipeOpen(stdout) || isPipeOpen(stderr);
   const stopOwned = () =>
-    (groupClosing ??= stopProcessGroup(child.pid, undefined, {
-      spawnedAt,
-      rootExited,
-      rootExitedAt: () => exitedAt,
-      hasOpenPipes,
-    }));
+    (groupClosing ??= stopProcessGroup(child.pid, undefined, () => treeExited));
   let exitTimer: ReturnType<typeof setTimeout> | undefined;
   let exitInfo:
     | { code: number | null; signal: NodeJS.Signals | null }
@@ -185,30 +206,30 @@ export function createTransport(
       // A Web Streams abort/close queues behind an in-flight write. Release it
       // from this owned, out-of-band close path before waiting for process reap.
       rejectPendingWrite?.();
-      child.stdin.destroy();
+      stdin.destroy();
       watch.dispose();
       if (process.platform === "win32") {
-        if (child.stdout.isPaused()) child.stdout.resume();
-        if (rootExited() && hasOpenPipes()) {
+        if (stdout.isPaused()) stdout.resume();
+        if (treeExited && hasOpenPipes()) {
           await new Promise<void>((resolve) => {
             let done = false;
             const finishSettle = () => {
               if (done) return;
               done = true;
               clearTimeout(settleTimer);
-              child.stdout.off("end", check);
-              child.stdout.off("close", check);
-              child.stderr.off("end", check);
-              child.stderr.off("close", check);
+              stdout.off("end", check);
+              stdout.off("close", check);
+              stderr.off("end", check);
+              stderr.off("close", check);
               resolve();
             };
             const check = () => {
               if (!hasOpenPipes()) finishSettle();
             };
-            child.stdout.on("end", check);
-            child.stdout.on("close", check);
-            child.stderr.on("end", check);
-            child.stderr.on("close", check);
+            stdout.on("end", check);
+            stdout.on("close", check);
+            stderr.on("end", check);
+            stderr.on("close", check);
             const settleTimer = setTimeout(finishSettle, 50);
             settleTimer.unref();
             check();
@@ -224,9 +245,10 @@ export function createTransport(
       } catch {
         /* cleanup errors must not prevent stream destruction */
       } finally {
-        child.stdin.destroy();
-        child.stdout.destroy();
-        child.stderr.destroy();
+        stdin.destroy();
+        stdout.destroy();
+        stderr.destroy();
+        sentinel?.destroy();
       }
     })().finally(finish));
   const fail = (message: string) => {
@@ -292,8 +314,8 @@ export function createTransport(
   const drainThenClose = () => {
     if (closed || exitTimer) return;
     if (process.platform === "win32") {
-      if (!isPipeOpen(child.stdout)) return;
-      if (child.stdout.isPaused()) {
+      if (!isPipeOpen(stdout)) return;
+      if (stdout.isPaused()) {
         drainDeferred = true;
         return;
       }
@@ -304,8 +326,8 @@ export function createTransport(
       exitTimer = undefined;
       if (closed) return;
       if (process.platform === "win32") {
-        if (!isPipeOpen(child.stdout)) return;
-        if (child.stdout.isPaused()) {
+        if (!isPipeOpen(stdout)) return;
+        if (stdout.isPaused()) {
           drainDeferred = true;
           return;
         }
@@ -367,7 +389,7 @@ export function createTransport(
           controller.desiredSize !== null &&
           controller.desiredSize > 0
         ) {
-          child.stdout.resume();
+          stdout.resume();
           if (process.platform === "win32" && drainDeferred) {
             drainDeferred = false;
             drainThenClose();
@@ -418,7 +440,7 @@ export function createTransport(
           };
           rejectPendingWrite = () => complete(new Error("closed"));
           try {
-            child.stdin.write(JSON.stringify(frame) + "\n", error => {
+            stdin.write(JSON.stringify(frame) + "\n", error => {
               if (settled) return;
               if (error && !closed) {
                 recordFailure("Antigravity stdin pipe closed.");
@@ -440,31 +462,33 @@ export function createTransport(
   child.once("error", () =>
     fail("Failed to start official agy; check Paseo's executable path."),
   );
-  child.stdin.on("error", () => {
+  stdin.on("error", () => {
     if (!closed) {
       recordFailure("Antigravity stdin pipe closed.");
       drainThenClose();
     }
   });
-  child.stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe."));
-  child.stderr.resume();
-  child.stdout.on("data", (chunk: Buffer) => {
+  stdout.on("error", () => fail("Failed to read from Antigravity stdout pipe."));
+  stderr.resume();
+  stdout.on("data", (chunk: Buffer) => {
     if (closed) return;
     try {
       buffer += decoder.write(chunk);
       consume();
       if (controller.desiredSize !== null && controller.desiredSize <= 0)
-        child.stdout.pause();
+        stdout.pause();
     } catch (e) {
       fail(e instanceof Error ? e.message : "ACP protocol error.");
     }
   });
-  child.stdout.once("end", endOutput);
+  stdout.once("end", endOutput);
   child.once("exit", (code, signal) => {
-    exitedAt = Date.now();
     exitInfo = { code, signal };
+    // The Windows helper reports what a direct spawn would have raised itself.
+    if (win && code === JOB_START_FAILED) fail("Failed to start official agy; check Paseo's executable path.");
+    if (win && code === JOB_SETUP_FAILED) fail("Could not create a Windows Job Object; the CLI process tree cannot be managed.");
     exited();
-    if (child.stdout.readableEnded) void endOutput();
+    if (stdout.readableEnded) void endOutput();
     else drainThenClose();
   });
   return {

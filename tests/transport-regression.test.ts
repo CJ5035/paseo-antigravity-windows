@@ -24,12 +24,12 @@ test("flushes final UTF8 frame without newline", async () => {
     await t.close();
   }
 });
-test("stdin EPIPE cannot discard a final stdout reply", async () => {
-  const code =
-    process.platform === "win32"
-      ? `const {spawn}=require('node:child_process');spawn(process.execPath,['-e',"setTimeout(()=>{console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{ready:true}}));setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:2,result:{final:true}})),40);setTimeout(()=>process.exit(0),80);},40)"],{stdio:['ignore','inherit','inherit'],detached:true,windowsHide:true});process.exit(0);`
-      : `require('node:fs').closeSync(0);console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{ready:true}}));setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:2,result:{final:true}})),30);setTimeout(()=>process.exit(0),70);`;
-  const t = make(code);
+// Windows equivalent with a native CLI: "Windows job: CLI closing stdin ..." in windows-job.test.ts.
+const posixFd0 = process.platform === "win32" ? { skip: "Node on Windows cannot close its own fd 0 (libuv makes fs.closeSync(0) a no-op)" } : {};
+test("stdin EPIPE cannot discard a final stdout reply", posixFd0, async () => {
+  const t = make(
+    `require('node:fs').closeSync(0);console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{ready:true}}));setTimeout(()=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:2,result:{final:true}})),30);setTimeout(()=>process.exit(0),70);`,
+  );
   try {
     const r = t.stream.readable.getReader();
     await r.read();

@@ -1,5 +1,7 @@
 # Windows Support Implementation Plan
 
+> **2026-12-03 update — superseded:** The 3-phase `taskkill`/CIM process-tree cleanup implemented per this plan was replaced in the upstream v0.8.0 merge by a Job Object helper (`server/windows-job.ts`): a small helper compiled once with PowerShell `Add-Type`, running the CLI inside a job with `KILL_ON_JOB_CLOSE` so Stop or CLI exit tears down the whole descendant tree, orphans included. This document is kept as a historical implementation record; it does not describe current behavior. See `README.md` / `OVERVIEW.md` / `CLAUDE.md` for the current description.
+
 > **2026-11-29 update:** Real-account live scripts (`scripts/live.ts`, `scripts/live-session-cwd.ts`) and the `test:live` command were removed. Live-test references below are historical and not runnable.
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.

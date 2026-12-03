@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { provider } from "../server/provider.ts";
 import type { ProviderEvent, ProviderInput } from "@getpaseo/plugin/server/provider";
+import { posixOnly } from "./platform.ts";
+// Windows processes have no signal exit status; a self-SIGTERM exits with code 1.
+const signals = posixOnly("Windows has no signal exit status");
 
 const fixture = String.raw`
 const send = m => console.log(JSON.stringify({jsonrpc:'2.0',...m}));
@@ -85,7 +88,7 @@ const signalFailure = process.platform === "win32"
   : /signal SIGTERM/;
 
 for (const restore of [false, true]) for (const scenario of ["exit", "signal", "init-exit"]) {
-  test(`open failure retains transport root cause (${scenario}, restore=${restore})`, {timeout: 10000}, async () => {
+  test(`open failure retains transport root cause (${scenario}, restore=${restore})`, {...(scenario === "signal" ? signals : {}), timeout: 10000}, async () => {
     const h = await setup();
     try {
       const event = await h.send(open("open", "s", scenario, restore));
@@ -99,15 +102,17 @@ for (const restore of [false, true]) for (const scenario of ["exit", "signal", "
 
 test("concurrent failures stay request-scoped and reused IDs cannot inherit diagnostics", {timeout: 10000}, async () => {
   const h = await setup();
+  // Two distinct root causes; Windows has no signal exit, so it uses another exit code.
+  const [second, cause] = process.platform === "win32" ? ["init-exit", /exit code 19/] : ["signal", /signal SIGTERM/];
   try {
     const results = await Promise.all([
       h.send(open("first", "a", "exit")),
-      h.send(open("second", "b", "signal")),
+      h.send(open("second", "b", second)),
     ]);
     for (const [index, event] of results.entries()) {
       assert.equal(event.type, "request.failed");
       if (event.type === "request.failed")
-        assert.match(event.error.message, index === 0 ? /exit code 17/ : signalFailure);
+        assert.match(event.error.message, index === 0 ? /exit code 17/ : cause);
     }
     const specific = await h.send(open("first", "a", "error"));
     assert.equal(specific.type, "request.failed");

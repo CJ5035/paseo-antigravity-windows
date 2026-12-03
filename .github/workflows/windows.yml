@@ -1,0 +1,35 @@
+name: windows
+
+# Windows coverage for the Job Object launch path. The full suites run here; tests
+# that exercise POSIX-only behavior are skipped individually via tests/platform.ts
+# with a stated reason, so any other failure fails this job.
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # --ignore-workspace: the repo root has a pnpm-workspace.yaml, and without this
+      # flag pnpm hoists tests/sdk-current's pinned SDK into the root install instead
+      # of keeping it an isolated, separately-locked dependency tree (see CLAUDE.md).
+      - run: pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts
+      # The pipe-lifecycle tests build a native (non-.NET) CLI fixture with gcc;
+      # fail here rather than letting them skip.
+      - run: gcc --version
+      - run: pnpm typecheck
+      - name: pnpm test (SDK 0.17.3)
+        run: pnpm test
+      - name: pnpm test:current (SDK 0.18.2)
+        run: pnpm test:current

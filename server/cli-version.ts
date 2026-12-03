@@ -1,4 +1,5 @@
 import { execLaunch } from "./platform";
+import { isWindowsHelperError } from "./windows-job";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
 
 export function cliVersion(stdout: string): string | undefined {
@@ -14,7 +15,9 @@ export async function checkCliVersion(launch: ProviderLaunch, timeout = 10000): 
     ({ stdout } = await execLaunch(launch.command,
       [...launch.args.slice(0, prefix), "--version"],
       {env: launch.env, timeout, maxBuffer:8192}));
-  } catch {
+  } catch (error) {
+    // Our fixed helper diagnostic is safe and actionable; surface it unchanged.
+    if (isWindowsHelperError(error)) throw error;
     throw new Error("CLI version check failed or exceeded the startup timeout. Check the executable and sign-in environment.");
   }
   const version = cliVersion(stdout);

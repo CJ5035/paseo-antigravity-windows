@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { homedir } from "node:os";
 import path from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { z } from "zod";
 import { spawnProcess } from "@getpaseo/plugin/server";
 import type { ProviderLaunch } from "@getpaseo/plugin/server/provider";
@@ -14,6 +15,13 @@ import {
 } from "@getpaseo/plugin/server/usage";
 import { stopProcessGroup } from "./process-group";
 import { getEnv, mergeEnv, prepareLaunch } from "./platform";
+import {
+  isWindowsHelperError,
+  JOB_SETUP_FAILED,
+  JOB_START_FAILED,
+  prepareWindowsHelper,
+  windowsJobLaunch,
+} from "./windows-job";
 import type { UsageSettingsSnapshot, UsageSettingsStore } from "./settings-store";
 
 const DEFAULT_TIMEOUT_MS = 18_000;
@@ -93,6 +101,8 @@ function usageDiagnostic(value: unknown): string | undefined {
 }
 
 function spawnErrorFailure(error: unknown): Error {
+  // The helper diagnostic is fixed and path-free; show it instead of a generic error.
+  if (isWindowsHelperError(error)) return new Error(error.message);
   const code =
     error !== null && typeof error === "object"
       ? (error as { code?: unknown }).code
@@ -314,26 +324,45 @@ export class Usage {
   ): Promise<RunCommandResult> {
     return new Promise<RunCommandResult>((resolve, reject) => {
       const isWindows = process.platform === "win32";
-      const spawnedAt = Date.now();
-      let exitedAt: number | undefined;
-      let stdoutClosed = false;
-      let stderrClosed = false;
       let child: ChildProcess;
+      let stdout: Readable | null;
+      let stderr: Readable | null;
+      let cliStdin: Writable | undefined;
+      let sentinel: Readable | undefined;
+      let treeExited = false;
       try {
         if (isWindows) {
           const windowsEnv = mergeEnv(env, {}, "win32");
-          const prepared = prepareLaunch(command, args, windowsEnv);
-          child = spawn(prepared.command, prepared.args, {
-            ...prepared.spawnOptions,
-            env: windowsEnv,
-            stdio: ["ignore", "pipe", "pipe"],
+          const prepared = prepareLaunch(command, args, windowsEnv, { platform: "win32" });
+          const run = windowsJobLaunch(prepared);
+          child = spawn(run.command, [], {
+            env: { ...windowsEnv, ...run.env },
+            windowsHide: true,
+            stdio: ["ignore", "ignore", "ignore", "pipe", "pipe", "pipe", "pipe"],
           });
+          const [, outStream, errStream, sentinelStream] = child.stdio.slice(3, 7) as [
+            Writable,
+            Readable,
+            Readable,
+            Readable,
+          ];
+          stdout = outStream;
+          stderr = errStream;
+          // CLI stdin (fd 3) is unused for /usage; drop it when the run settles.
+          cliStdin = child.stdio[3] as Writable;
+          sentinel = sentinelStream;
+          const exitedTree = () => {
+            treeExited = true;
+          };
+          sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
         } else {
           child = spawnProcess(command, args, {
             env,
             stdio: ["ignore", "pipe", "pipe"],
             detached: true,
           });
+          stdout = child.stdout;
+          stderr = child.stderr;
         }
       } catch (error) {
         reject(spawnErrorFailure(error));
@@ -355,29 +384,6 @@ export class Usage {
         },
       };
       this.activeRuns.add(activeRun);
-
-      const isOpen = (
-        stream: NodeJS.ReadableStream & { readableEnded?: boolean; destroyed?: boolean },
-        closed: boolean,
-      ) => !closed && !stream.readableEnded && !stream.destroyed;
-      const hasOpenPipes = () =>
-        (child.stdout ? isOpen(child.stdout, stdoutClosed) : false) ||
-        (child.stderr ? isOpen(child.stderr, stderrClosed) : false);
-      child.once("exit", () => {
-        exitedAt = Date.now();
-      });
-      child.stdout?.once("end", () => {
-        stdoutClosed = true;
-      });
-      child.stdout?.once("close", () => {
-        stdoutClosed = true;
-      });
-      child.stderr?.once("end", () => {
-        stderrClosed = true;
-      });
-      child.stderr?.once("close", () => {
-        stderrClosed = true;
-      });
 
       const cleanupTimersAndTracking = () => {
         clearTimeout(timer);
@@ -403,23 +409,17 @@ export class Usage {
         killing = true;
         try {
           if (isWindows) {
-            await stopProcessGroup(child.pid, this.killGraceMs, {
-              spawnedAt,
-              rootExited: () =>
-                exitedAt !== undefined ||
-                child.exitCode !== null ||
-                child.signalCode !== null,
-              rootExitedAt: () => exitedAt,
-              hasOpenPipes,
-            });
+            await stopProcessGroup(child.pid, this.killGraceMs, () => treeExited);
           } else {
             await stopProcessGroup(child.pid, this.killGraceMs);
           }
         } catch {
           // Best-effort cleanup; final rejection uses our explicit termination reason.
         } finally {
-          child.stdout?.destroy();
-          child.stderr?.destroy();
+          cliStdin?.destroy();
+          stdout?.destroy();
+          stderr?.destroy();
+          sentinel?.destroy();
         }
       };
 
@@ -440,7 +440,7 @@ export class Usage {
       }, this.timeoutMs);
       timer.unref?.();
 
-      child.stdout?.on("data", (chunk: Buffer | string) => {
+      stdout?.on("data", (chunk: Buffer | string) => {
         if (settled || termination !== "none") return;
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
         stdoutBytes += buf.byteLength;
@@ -454,7 +454,7 @@ export class Usage {
         stdoutChunks.push(buf);
       });
 
-      child.stderr?.on("data", (chunk: Buffer | string) => {
+      stderr?.on("data", (chunk: Buffer | string) => {
         if (settled || termination !== "none") return;
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
         stderrBytes += buf.byteLength;
@@ -505,9 +505,25 @@ export class Usage {
           finishReject(new Error("Antigravity usage command was interrupted by a signal."));
           return;
         }
-        const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+        const stdoutText = Buffer.concat(stdoutChunks).toString("utf8");
+        if (isWindows && code === JOB_START_FAILED) {
+          finishReject(
+            new Error(
+              "Antigravity usage executable was not found. Check the daemon PATH or the configured command.",
+            ),
+          );
+          return;
+        }
+        if (isWindows && code === JOB_SETUP_FAILED) {
+          finishReject(
+            new Error(
+              "Could not create a Windows Job Object; the Antigravity usage process tree cannot be managed.",
+            ),
+          );
+          return;
+        }
         if (code !== 0) {
-          const diagnostic = usageDiagnostic(usageJson(stdout));
+          const diagnostic = usageDiagnostic(usageJson(stdoutText));
           if (diagnostic) {
             finishReject(new Error(diagnostic));
             return;
@@ -521,7 +537,7 @@ export class Usage {
           );
           return;
         }
-        finishResolve({ cancelled: null, stdout });
+        finishResolve({ cancelled: null, stdout: stdoutText });
       });
     });
   }
@@ -559,6 +575,9 @@ export class Usage {
       },
       fetch: async (value) => {
         await this.ensureSettingsLoaded();
+        // Prepare the Job Object helper before snapshot capture so the critical
+        // section below keeps its zero-await invariant.
+        if (process.platform === "win32") await prepareWindowsHelper();
         // Synchronous snapshot check + generation capture with zero awaits before spawn & activeRuns registration.
         const startSnapshot = this.currentSnapshotSync();
         if (!startSnapshot || !isAllowedSnapshot(startSnapshot)) {

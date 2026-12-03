@@ -1,22 +1,56 @@
 # Better Paseo Antigravity validation
 
-## Unreleased: Windows support + upstream v0.7.1 merge
+## Unreleased: merge upstream v0.8.0 into Windows-support `main`
 
-- Environment: Windows 11 (`Microsoft Windows NT 10.0.26300.0`, `x64`), Node.js `v22.23.4`, root SDK `@getpaseo/plugin` pinned at `0.17.3`; `tests/sdk-current` pins `0.18.2` for question-card tests.
-- Integrated upstream v0.6.1–v0.7.1: ACP elicitation question cards and Stop-delivery fixes, restored plan-quota usage source (default on, live toggle), shared catalog discovery, and associated tests/docs.
-- Windows support retained: 3-phase process-tree cleanup, monotonic cleanup budget with wall-clock Phase 3 timestamps, `.exe`/`.cmd`/`.bat` launch resolution, case-insensitive env merging, Windows path normalization.
-- Windows adaptations for new features: quota account keys use `ANTIGRAVITY_HOME` → `USERPROFILE` → `HOME`, case-insensitive lookup and lowercased Windows paths; quota child cleanup uses Windows process-tree cleanup; catalog cache identity accepts `agy`/`agy.exe` only; `.cmd`/`.bat` wrappers retain target-scoped discovery. Windows `.cmd` usage success path is covered by a mock CLI test. POSIX-only signal-ignore tests are skipped on `win32` with the gap recorded below.
-- Test safety: `pnpm test`, `test:questions` and `test:current` use local mock ACP subprocesses and injected clocks only, never a real Google account. `test:live` and `scripts/live*.ts` remain removed.
-- Automated checks (verified on Windows 11 `x64` / Node.js `v22.23.4` after resolving the upstream v0.7.1 merge):
-  - `pnpm install` and `pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts`: pass.
-  - `pnpm typecheck`: pass (server `tsc --noEmit` + `tsconfig.client.json --noEmit`).
-  - `pnpm test` (baseline SDK `0.17.3`): `551` tests, `548` passed, `0` failed, `3` skipped.
-  - `pnpm test:questions` (SDK `0.18.2`): `33/33` passed, no skips/cancellations.
-  - `pnpm test:current` (SDK `0.18.2` full suite): `576` tests, `573` passed, `0` failed, `3` skipped.
-  - 3× repeat of catalog/usage suites (`catalog-cache-key`, `catalog-windows`, `catalog-discovery`, `usage`, `usage-windows`): each run `99` tests, `98` passed, `0` failed, `1` skipped.
-  - `git diff --check` / `git diff --cached --check`: pass.
-- Manual/unverified on Windows: Paseo client settings screen (usage + recovery), settings persistence, plugin media assets, real `agy -p /usage` quota display, question-card UI, real background-task output shapes, recovery-failure tree cleanup, physical sleep/wake.
-- Known Windows boundaries: no Win32 Job Object; a multi-hop orphan whose intermediate parent exits before the Phase 3 CIM snapshot cannot be linked; hard-killing the daemon does not auto-reap children; child termination reports exit codes rather than POSIX signals.
+- Merge context: upstream `246d399` (v0.8.0, Windows support via Job Object process cleanup, PR #5) merged into local `main` (`b647048`); merge base `397fcdb`. No commit was made by this verification pass — `MERGE_HEAD` is left intact for human confirmation.
+- Environment: Windows 11 (`Microsoft Windows NT 10.0.26300.0`, `x64`), Node.js `v22.23.4`, pnpm `11.3.0`, gcc `16.1.0` (compiles the native CLI test fixture), root SDK `@getpaseo/plugin` pinned at `0.17.3`; `tests/sdk-current` pins `0.18.2`.
+- Measured commands and results in this environment, at this merge state:
+  - `pnpm install`: pass (already up to date).
+  - `pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts`: pass (already up to date).
+  - `pnpm typecheck`: pass, exit 0.
+  - `pnpm test` (SDK `0.17.3`, preloaded via `tests/windows-helper.setup.ts`; includes 2 final-review no-preload first-use tests): `559` tests, `552` passed, `0` failed, `7` skipped, exit 0.
+  - `pnpm test:questions` (SDK `0.18.2`): `33` tests, `32` passed, `0` failed, `1` skipped, exit 0.
+  - `pnpm test:current` (SDK `0.18.2` full suite, includes the 2 final-review no-preload first-use tests): `584` tests, `576` passed, `0` failed, `8` skipped, exit 0.
+  - `git diff --check`: failed before this resolution (leftover conflict markers in `VALIDATION.md` at lines 3, 21, 39); clean after this edit.
+  - `git diff --cached --check`: pass, exit 0.
+- The 7 skipped tests in `pnpm test`, by name — all platform-boundary skips, none are failures:
+  1. `equivalent targets coalesce real SDK mock discovery, including subsequent refresh` — POSIX-only: coalescing needs a directly executable command named `agy`.
+  2. `SDK delivers specific runtime and turn failure: signal-term` — POSIX-only: Windows has no signal exit status.
+  3. `open failure retains transport root cause (signal, restore=false)` — POSIX-only: Windows has no signal exit status.
+  4. `open failure retains transport root cause (signal, restore=true)` — POSIX-only: Windows has no signal exit status.
+  5. `stdin EPIPE cannot discard a final stdout reply` — Node on Windows cannot close its own fd 0 (libuv makes `fs.closeSync(0)` a no-op).
+  6. `cleanup owns descendants even after the launcher exits` — Windows: the Job Object kills the grandchild when the launcher exits instead; see `windows-job.test.ts`.
+  7. `missing execute permission has a distinct diagnostic` — POSIX-only: Windows has no execute permission bit.
+  (`test:current` skips 8: the same 7 platform-boundary cases plus the SDK-`0.18.2`-specific `SDK 0.18.2 Stop behind a 4MiB form answer (cross-turn)`; that same case is the `test:questions` skip.)
+- Timing note: the README's `~1 s` cold compile and `~60 ms` reuse figures for the Windows Job Object helper are upstream's numbers, not measured in this local verification pass. Both the `pnpm test` and `pnpm test:current` rows above were re-measured after the 2 final-review first-use tests were added.
+- 3× repeat of the sensitive suites (`node --import tsx --import ./tests/windows-helper.setup.ts --test --test-concurrency=4 <files>`); all three runs were identical per suite:
+  - `tests/transport.test.ts tests/transport-regression.test.ts tests/stream-pressure.test.ts`: `14` tests, `12` passed, `0` failed, `2` skipped (×3).
+  - `tests/usage.test.ts tests/usage-windows.test.ts`: `68` tests, `67` passed, `0` failed, `1` skipped (×3).
+  - `tests/process-group.test.ts`: `8` tests, `8` passed, `0` failed, `0` skipped (×3).
+  - `tests/catalog-cache-key.test.ts tests/catalog-discovery.test.ts tests/catalog-windows.test.ts`: `32` tests, `31` passed, `0` failed, `1` skipped (×3).
+  - `tests/stall-recovery.test.ts`: `47` tests, `47` passed, `0` failed, `0` skipped (×3).
+  - `tests/windows-job.test.ts`: `14` tests, `14` passed, `0` failed, `0` skipped (×3).
+- Windows support after the merge: upstream's Job Object (`KILL_ON_JOB_CLOSE`) helper in `server/windows-job.ts`, launched via PowerShell `Add-Type` and compiled once per source hash (single-flight, 60s timeout), replaced the old three-phase `taskkill`/CIM process-tree cleanup path; Windows now signals through `windowsSignal(pid, treeExited)` in `server/process-group.ts` with no `taskkill` fallback. Pipe ownership matches POSIX: CLI stdio travels on fds 3–5 with the helper dropping its own copies immediately after `CreateProcessW`; an fd 6 sentinel pipe makes `stopProcessGroup` wait for the CLI process tree to actually exit rather than resolving while the Job Object is still tearing down.
+- Behavior boundary: on Windows, the Job Object reaps all descendants on Stop/CLI exit; POSIX process-group semantics on macOS/Linux are unchanged.
+- Explicit unverified items (not run in this environment/pass; stated here rather than assumed passing): a real `agy` ACP session's Stop/residue check against a live process tree; the Paseo client settings page (usage + recovery) rendering; catalog discovery against a real `agy` CLI; quota reporting against a real account; physical sleep/wake; background-task survival across a real daemon restart.
+
+## 0.8.0 release: Windows support via Job Object process cleanup (PR #5)
+
+- Added Windows support by launching `agy acp` inside a `KILL_ON_JOB_CLOSE` Job Object helper (`server/windows-job.ts`) compiled asynchronously once per source hash with PowerShell `Add-Type` (single-flight, 60s timeout, safe diagnostics). macOS and Linux paths remain unchanged behind `process.platform === "win32"`.
+- Pipe ownership and shutdown semantics match POSIX: CLI stdio travels on fds 3–5 with the helper dropping its own copies immediately after `CreateProcessW` (verified with a native C fixture `tests/windows-cli-fixture.c`), and an fd 6 sentinel pipe ensures `stopProcessGroup` waits until the CLI process tree has actually exited rather than resolving while the kernel is still tearing down the Job Object.
+- Added `.github/workflows/windows.yml` running full `pnpm typecheck`, `pnpm test` and `pnpm test:current` on `windows-latest`, with POSIX-only tests marked individually via `posixOnly(reason)` in `tests/platform.ts`.
+- Verification on `main`:
+  - macOS local run: `pnpm typecheck` and `git diff --check` pass; baseline SDK `0.17.3`: 516 passed / 10 Windows-only skipped / 0 failed; pinned SDK `0.18.2`: 541 passed / 10 Windows-only skipped / 0 failed.
+  - Windows CI on `main` (`e6501e7`, GitHub Actions run `47027840129`): passed on `windows-latest` across both SDK suites.
+
+## 0.7.2 release: inline skill completion (Issue #10)
+
+- Restored the official Antigravity adapter's fallback classification: preserve explicit `kind`; otherwise classify known built-in names as `command` and other names as `skill`. This prevents the host's default-to-command behavior from removing all unclassified skills from inline `/` completion. No dependency, minimum-host-version, transport or permission changes.
+- Failing-first regression: the non-built-in skill test failed against the old implementation (`undefined` instead of `skill`) and passes after the fix. Tests cover all known built-in names, non-built-in fallbacks, explicit kinds overriding name-based defaults, preservation of descriptions/argument hints, and input non-mutation. The targeted modern ACP suite passes 16/16.
+- `pnpm typecheck` and `git diff --check` pass. Baseline SDK `0.17.3`: 509/509 tests pass; pinned SDK `0.18.2`: 534/534 pass, with zero failures, skips or cancellations.
+- Reloaded the local directory plugin on Paseo `0.18.2`; status returned `running` with no load error. A separate real `agy` session through the updated provider and SDK `0.18.2` returned 29 entries: 19 classified as skills and 10 as commands. No prompt was sent by this probe, and its connection was closed afterward.
+- The maintainer then confirmed the composer behavior was fixed in manual testing. This is maintainer-reported UI acceptance, separate from the agent's CLI classification check; no independent code review or mobile-specific acceptance is claimed.
+- Updated README and both overview translations to describe the fallback accurately.
 
 ## 0.7.1 release: shared catalog discovery (Issue #4)
 

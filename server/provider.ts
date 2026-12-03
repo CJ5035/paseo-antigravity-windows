@@ -17,6 +17,7 @@ import { vendor, options } from "./vendor";
 import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
+import { isWindowsHelperError, prepareWindowsHelper } from "./windows-job";
 import { getCatalogCacheKey } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
@@ -63,13 +64,15 @@ export function provider(
             { env: launch.env, signal, timeout: 10000, maxBuffer: 8192 },
           );
           return { status: "installed", version: cliVersion(stdout) };
-        } catch {
+        } catch (error) {
           // Preserve cancellation without exposing the caller's reason or exec output.
           if (signal.aborted) {
             const error = new Error("CLI installation inspection cancelled.");
             error.name = "AbortError";
             throw error;
           }
+          // Surface the fixed, path-free helper diagnostic instead of a generic failure.
+          if (isWindowsHelperError(error)) throw error;
           throw new Error("CLI installation inspection failed or timed out.");
         }
       },
@@ -98,7 +101,8 @@ export function provider(
             id: "better-paseo-antigravity",
             label: "Better Paseo Antigravity",
             acpOptions: { startupTimeoutMs: remaining() },
-            connector: () => {
+            connector: async () => {
+              if (process.platform === "win32") await prepareWindowsHelper();
               const t = createTransport(
                 launch,
                 { cwd: homedir(), env: {} },
@@ -131,7 +135,10 @@ export function provider(
           diagnostic: `CLI ${version} and ACP handshake succeeded. Account and model access are still verified when opening a session.\n${signIn}`,
         };
       } catch (error) {
-        if (phase === "CLI version check" && error instanceof Error)
+        // Helper preparation can fail in any phase, including before the version
+        // check; its message is fixed and path-free, so show it as-is.
+        if (isWindowsHelperError(error)) safeFailure = error.message;
+        else if (phase === "CLI version check" && error instanceof Error)
           safeFailure = error.message;
         return {
           available: false,
@@ -221,9 +228,11 @@ export function provider(
         label: "Better Paseo Antigravity",
         acpOptions: options,
         transformers: [vendor],
-        connector: () => {
+        connector: async () => {
           if (closed) throw new Error("Provider is closed.");
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
+          if (process.platform === "win32") await prepareWindowsHelper();
+          if (closed) throw new Error("Provider is closed.");
           if (context.sessionId) failures.delete(context.sessionId);
           const transport = createTransport(
             launch,
