@@ -143,6 +143,34 @@ paseo plugin update better-paseo-antigravity
    - **Proxy the injected Paseo MCP tools** (default: **Off**): An opt-in workaround for `agy acp` silently dropping the largest session-injected MCP tools. See [Paseo MCP Lazy Proxy](#paseo-mcp-lazy-proxy-opt-in).
    - **Directly listed tools**: Shown when the proxy is enabled. Tool names separated by commas or spaces (up to 32) that stay listed under their own names; the default is eight Paseo orchestration tools. Tools contributed by other plugins are never assumed, so add them here yourself. Applies to sessions created or reconnected afterwards; an open session keeps its tool list.
 
+## Optional custom provider
+
+The plugin also registers `better-paseo-antigravity-custom`, hidden unless that ID is configured under `agents.providers` in `~/.paseo/config.json`. It keeps the default `better-paseo-antigravity` provider unchanged while offering a second entry for a custom CLI wrapper, shared-brain ACP proxy, or secondary account/profile.
+
+Merge an entry like this into your existing configuration (use your own absolute paths):
+
+```json
+{
+  "agents": {
+    "providers": {
+      "better-paseo-antigravity-custom": {
+        "label": "Antigravity · Shared brain",
+        "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
+        "env": {
+          "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
+        }
+      }
+    }
+  }
+}
+```
+
+Do not add `extends: "acp"`: this is an override of the plugin's registered provider, not a separate generic ACP provider. `label` changes its display name; `command` replaces the entire launch command; `env` supplies wrapper/profile configuration. Run `paseo reload` after editing; changes apply to future launches. Remove this entry and reload to hide it again.
+
+Both entries use exactly the same hardened provider implementation and host-level `stall-recovery`, `mcp-lazy-proxy`, and `usage-quota` settings; no extra settings page is added. Catalog identities are separated by provider ID, while unknown wrappers still use per-target discovery. A second provider ID alone does not isolate login state: configure the wrapper/environment for a separate account if needed, and only use trusted wrappers/proxies because they receive session data and the launch environment.
+
+The wrapper must preserve the official CLI contract: the launch arguments must contain `acp`, version probes replace `acp` and following arguments with `--version` (reporting the underlying `agy >=1.5.15`), and plan usage replaces them with `-p /usage --output-format json`. Any prefix arguments are preserved. ACP stdout must remain protocol-only. Global usage discovery still uses the main provider; session usage supports both providers and retains account deduplication, the shared off switch, and the custom ACP data-directory guard. Wrappers that cannot serve usage can use the shared Plan quota usage toggle to disable queries for both entries.
+
 ## Plan-Quota Usage & Terms of Service (`v0.7.0`)
 
 In `v0.4.0`, plan-quota queries were removed because Google Antigravity's earlier Terms of Service wording was ambiguous about headless CLI invocation. On December 1, 2026, Google updated the [Google Antigravity Additional Terms of Service](https://antigravity.google/terms) to explicitly permit running the unmodified official Antigravity harness through its supported interfaces—including wrapping it with a third-party UI via ACP and running the Antigravity CLI in headless mode—and confirmed that any Antigravity terms enforcement affects only Antigravity access with an appeal path rather than the broader Google account.

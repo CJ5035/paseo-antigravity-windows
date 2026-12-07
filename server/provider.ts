@@ -18,7 +18,7 @@ import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
 import { isWindowsHelperError, prepareWindowsHelper, WindowsHelperError } from "./windows-job";
-import { getCatalogCacheKey } from "./catalog-cache-key";
+import { createCatalogCacheKey, getCatalogCacheKey } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
@@ -49,8 +49,15 @@ interface ProxyStart {
 }
 type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
 
+export const DEFAULT_PROVIDER_ID = "better-paseo-antigravity";
+export const CUSTOM_PROVIDER_ID = "better-paseo-antigravity-custom";
+
 export function provider(
   testOptions: {
+    id?: string;
+    label?: string;
+    description?: string;
+    requiresConfiguration?: boolean;
     limits?: Limits;
     recovery?: RecoveryOptions;
     settings?: StallRecoverySettingsHandle;
@@ -68,16 +75,21 @@ export function provider(
     prepareHelper?: () => Promise<unknown>;
   } = {},
 ): ProviderRegistration {
+  const id = testOptions.id ?? DEFAULT_PROVIDER_ID;
+  const label = testOptions.label ?? "Better Paseo Antigravity";
   const prepareHelper =
     testOptions.prepareHelper ??
     (process.platform === "win32" ? prepareWindowsHelper : undefined);
   return {
-    id: "better-paseo-antigravity",
-    label: "Better Paseo Antigravity",
+    id,
+    label,
     icon: "icon.svg",
-    description: "Reuses official CLI sign-in and configuration; optional SSE stall auto-recovery (off by default, configurable in plugin settings).",
+    description: testOptions.description ?? "Reuses official CLI sign-in and configuration; optional SSE stall auto-recovery (off by default, configurable in plugin settings).",
+    ...(testOptions.requiresConfiguration === undefined
+      ? {}
+      : { requiresConfiguration: testOptions.requiresConfiguration }),
     command: ["agy", "acp", "--disable-telemetry"],
-    getCatalogCacheKey,
+    getCatalogCacheKey: id === DEFAULT_PROVIDER_ID ? getCatalogCacheKey : createCatalogCacheKey(id),
     docsUrl: "https://paseo.sh/docs/supported-providers/antigravity",
     installation: {
       installUrl: "https://antigravity.google/docs/getting-started?tab=cli",
@@ -125,8 +137,8 @@ export function provider(
         const probes = new Set<OwnedTransport>();
         try {
           const probe = runAcpProvider({
-            id: "better-paseo-antigravity",
-            label: "Better Paseo Antigravity",
+            id,
+            label,
             acpOptions: { startupTimeoutMs: remaining() },
             connector: async () => {
               if (prepareHelper) {
@@ -327,8 +339,8 @@ export function provider(
         return done;
       };
       const shim = runAcpProvider({
-        id: "better-paseo-antigravity",
-        label: "Better Paseo Antigravity",
+        id,
+        label,
         acpOptions: options,
         transformers: [vendor],
         connector: async () => {

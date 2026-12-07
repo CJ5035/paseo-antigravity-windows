@@ -76,6 +76,34 @@ Provider 状态检查会在共享的约 95 秒冷启动预算内校验 `agy` CLI
 
 Google 于 2026 年 12 月 1 日更新 Antigravity 服务条款，明确允许通过受支持接口运行未修改的官方 harness 及 CLI headless mode（`agy -p`），且合规处理仅限 Antigravity 访问而不波及 Google 主账号。自 `v0.7.0` 起，插件恢复「主机 → 使用情况 → 套餐用量」中的配额展示（首次正常安装默认开启，按需执行 `agy -p /usage --output-format json`，复用 Paseo 5 分钟缓存，18 秒超时配合平台原生进程树清理，不产生会话记录；API Key 登录态降级为无订阅配额提示），并可在插件设置页的 `usage-quota` 开关中随时切换。关闭开关会立即取消在途查询、丢弃迟到结果、停止新调用并从后续发现结果中移除（Paseo 已缓存的旧报告可能在手动刷新或 5 分钟缓存过期前短暂保留；重新开启会递增输入代次，下次发现直接绕过关闭期缓存）。若 `usage-quota` 配置文件损坏或无法读取，插件会 fail-closed 禁止查询，绝不擅自运行 `agy -p /usage`。遇到自定义 `--app-data-dir`／`--gemini-dir`／`--cli_dir_name` 时返回安全错误，绝不静默查询默认账号。
 
+## 可选分身 Provider
+
+插件同时注册 `better-paseo-antigravity-custom`，仅在 `~/.paseo/config.json` 的 `agents.providers` 下配置该 ID 后激活；不配置时默认隐藏。它可以连接自定义 CLI 包装器、共享大脑 ACP 代理或独立账号／配置，同时保留原有纯净版 `better-paseo-antigravity`。
+
+将以下条目合并到现有配置，替换为自己的绝对路径：
+
+```json
+{
+  "agents": {
+    "providers": {
+      "better-paseo-antigravity-custom": {
+        "label": "Antigravity · 共享大脑",
+        "command": ["/absolute/path/to/agy-wrapper", "acp", "--disable-telemetry"],
+        "env": {
+          "ANTIGRAVITY_HOME": "/absolute/path/to/secondary-profile"
+        }
+      }
+    }
+  }
+}
+```
+
+`label` 覆写显示名称，`command` 完整替换启动命令，`env` 提供包装器或账号配置。不要添加 `extends: "acp"`：这里覆写的是本插件已注册的 Provider，而不是另外创建通用 ACP Provider。修改后运行 `paseo reload`，对后续启动生效；删除该条目并重载即可再次隐藏。
+
+分身完全复用主 Provider 的稳定性加固，共享同一套宿主级 `stall-recovery`、`mcp-lazy-proxy` 和 `usage-quota` 设置，不增加设置页面。目录缓存按 Provider ID 隔离；未知包装器仍采用逐目标发现。分身 ID 本身不隔离登录态，独立账号需由包装器／环境配置实现。包装器与代理可接触会话数据和启动环境，只应使用可信实现。
+
+包装器须保留官方 CLI 契约：启动参数包含 `acp`；版本探测会将 `acp` 及后续参数替换为 `--version`，须报告底层 `agy >=1.5.15` 的版本；套餐用量查询则替换为 `-p /usage --output-format json`。两者均保留 `acp` 之前的前缀参数，ACP 标准输出不得混入日志。全局用量仍使用主 Provider，会话用量兼容两个 Provider，保留账号去重、共享关闭开关及自定义 ACP 数据目录防护。不支持用量查询的包装器可通过共享的套餐用量开关关闭查询，但会同时影响两个入口。
+
 ## 隐私与边界
 
 Prompt 与工具输出会通过本机官方 `agy` CLI 使用你现有的登录态发送至 Google Antigravity 服务端。插件不会创建单独的 OAuth 流程、账号目录或模型服务流量代理。开启 MCP 延迟代理后，Paseo 工具发现与调用经过每会话独立的本机回环 HTTP 监听；上游会话 header 仅在内存中用于转发，不记录或持久化其中的凭据，也不会覆盖 `GEMINI_HOME`、`SSH_*` 或 `BROWSER`。插件不读取私有的原生会话 SQLite 数据库或原始记录。旧版本已写入时间线的进度提示仍会作为历史记录保留。账号资格、速率限制与网络故障无法由插件绕过。在 Windows 上，CLI 运行在一个 Job Object 辅助进程（`KILL_ON_JOB_CLOSE`）内，该辅助进程按源码版本用内置 PowerShell `Add-Type` 编译一次；因此 Stop 或 CLI 退出都会连带清除整棵进程树，孤儿进程也不例外，无需依赖重建的父子进程链；辅助进程准备失败是一次明确诊断的硬失败，不会静默回退。强杀 Paseo 守护进程本身仍不会主动回收该 Job；Windows 子进程终止报告退出码而非 POSIX 信号名。Windows 设置页、问题卡片与真实额度展示仍待验证。

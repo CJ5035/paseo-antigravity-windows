@@ -16,7 +16,7 @@ import {
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 
-test("contribute registers the host settings, the usage source, and the ACP provider", async () => {
+test("contribute registers shared host settings, usage, and default plus opt-in ACP providers", async () => {
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
@@ -81,7 +81,7 @@ test("contribute registers the host settings, the usage source, and the ACP prov
     ],
   );
 
-  assert.equal(providers.length, 1);
+  assert.equal(providers.length, 2);
   const registration = providers[0]!;
   assert.equal(registration.id, "better-paseo-antigravity");
   assert.equal(registration.label, "Better Paseo Antigravity");
@@ -89,20 +89,48 @@ test("contribute registers the host settings, the usage source, and the ACP prov
   assert.equal(typeof registration.connect, "function");
   assert.equal(typeof registration.status, "function");
   assert.equal(typeof registration.getCatalogCacheKey, "function");
+  assert.equal("requiresConfiguration" in registration, false);
+  const custom = providers[1]!;
+  assert.equal(custom.id, "better-paseo-antigravity-custom");
+  assert.equal(custom.label, "Better Paseo Antigravity (Custom)");
+  assert.equal(custom.requiresConfiguration, true);
+  assert.match(custom.description!, /Optional second Antigravity provider/);
+  assert.deepEqual(custom.command, registration.command);
+  assert.equal(typeof custom.connect, "function");
+  assert.equal(typeof custom.status, "function");
+  assert.equal(typeof custom.getCatalogCacheKey, "function");
 
   assert.equal(usageSources.length, 1);
   const usageSource = usageSources[0]!;
   assert.equal(usageSource.id, "better-paseo-antigravity");
   assert.equal(usageSource.label, "Better Paseo Antigravity");
   assert.equal(usageSource.provider, "better-paseo-antigravity");
-  assert.deepEqual(usageSource.providers, ["better-paseo-antigravity"]);
+  assert.deepEqual(usageSource.providers, [registration.id, custom.id]);
 
   // Enabled by default -> discovers launch; toggling usage-quota off disables discovery immediately.
   const launch = { command: process.execPath, args: ["acp"], env: {} };
   const initialAccounts = await usageSource.discover({ kind: "global", launch });
   assert.equal(initialAccounts.length, 1);
+  for (const { id } of providers) {
+    // Same account/launch deduplicates across global and both session providers.
+    assert.deepEqual(
+      await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
+      initialAccounts,
+    );
+  }
+  assert.deepEqual(
+    await usageSource.discover({ kind: "session", provider: "other", env: {}, launch }),
+    [],
+  );
   emitUsageState!({ status: "ready", revision: "rev-2", values: { enabled: false } });
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
+  for (const { id } of providers) {
+    assert.deepEqual(
+      await usageSource.discover({ kind: "session", provider: id, env: {}, launch }),
+      [],
+    );
+  }
+  assert.equal((await usageSource.fetch(initialAccounts[0]!.input)).status, "unavailable");
   // Re-enabling advances input generation so host caches do not reuse disabled-state entries.
   emitUsageState!({ status: "ready", revision: "rev-3", values: { enabled: true } });
   const reenabledAccounts = await usageSource.discover({ kind: "global", launch });

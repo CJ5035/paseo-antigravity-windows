@@ -31,8 +31,10 @@ const pathVariables = [
 const pathListVariables = ["PATH", "SSL_CERT_DIR", "XDG_CONFIG_DIRS", "XDG_DATA_DIRS"];
 
 /** A host-owned cache identity, not a second cache or an authentication check. */
-export const getCatalogCacheKey: NonNullable<ProviderRegistration["getCatalogCacheKey"]> =
-  async ({ launch }) => {
+export function createCatalogCacheKey(
+  providerId = "better-paseo-antigravity",
+): NonNullable<ProviderRegistration["getCatalogCacheKey"]> {
+  return async ({ launch }) => {
     if (!launch || !isAbsolute(launch.command) ||
         !isAgyCommandName(basename(launch.command)) ||
         launch.args[0] !== "acp" || !launch.args.slice(1).every(arg => switches.has(arg)))
@@ -56,7 +58,11 @@ export const getCatalogCacheKey: NonNullable<ProviderRegistration["getCatalogCac
     // credentials, paths or arguments. No filesystem reads or CLI probes here.
     const env = Object.entries(launch.env).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
     const digest = createHash("sha256")
-      .update(JSON.stringify(["better-paseo-antigravity:catalog/v1", launch.command, launch.args, env]))
+      .update(JSON.stringify([`${providerId}:catalog/v1`, launch.command, launch.args, env]))
       .digest("hex");
     return `v1:${digest}`;
   };
+}
+
+// Preserve the original default identity and callback for existing consumers.
+export const getCatalogCacheKey = createCatalogCacheKey();

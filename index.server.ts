@@ -5,7 +5,7 @@ import {
   createRecoverySettingsStore,
   createUsageSettingsStore,
 } from "./server/settings-store";
-import { provider } from "./server/provider";
+import { CUSTOM_PROVIDER_ID, provider } from "./server/provider";
 import { Usage } from "./server/usage";
 
 export default function contribute(server: PluginServerContext) {
@@ -18,6 +18,17 @@ export default function contribute(server: PluginServerContext) {
 
   server.registerUsageSource(usage.registration());
   server.registerProvider(provider({ settingsStore, mcpProxyStore }));
+  server.registerProvider(
+    provider({
+      id: CUSTOM_PROVIDER_ID,
+      label: "Better Paseo Antigravity (Custom)",
+      description:
+        "Optional second Antigravity provider activated when configured under agents.providers in ~/.paseo/config.json (for a custom CLI wrapper, ACP proxy, or secondary profile). Reuses all Better Paseo Antigravity hardening.",
+      requiresConfiguration: true,
+      settingsStore,
+      mcpProxyStore,
+    }),
+  );
   return () => {
     usage.dispose();
     settingsStore.dispose();

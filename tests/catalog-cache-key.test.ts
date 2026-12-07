@@ -2,8 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { delimiter } from "node:path";
 import type { ProviderCatalogOptions, ProviderLaunch } from "@getpaseo/plugin/server/provider";
-import { getCatalogCacheKey } from "../server/catalog-cache-key.ts";
-import { provider } from "../server/provider.ts";
+import { createCatalogCacheKey, getCatalogCacheKey } from "../server/catalog-cache-key.ts";
+import { CUSTOM_PROVIDER_ID, DEFAULT_PROVIDER_ID, provider } from "../server/provider.ts";
 
 const launch: ProviderLaunch = {
   command: "/opt/bin/agy",
@@ -26,6 +26,30 @@ test("provider exposes the shared catalog identity on its outer registration", a
   ];
   for (const target of targets)
     assert.equal(await provider().getCatalogCacheKey!({ ...target, launch }), expected);
+});
+
+test("default catalog identity is byte-for-byte compatible and custom providers are isolated", async () => {
+  const input = {
+    scope: "global" as const,
+    launch: { ...launch, env: { Z: "fixture", HOME: "/home/fixture" } },
+  };
+  // Golden value from the pre-factory JSON/hash format, not computed by the new implementation.
+  const historical = "v1:f1402e57dd616fbbe824bc44542f055fc13656ed9a4c44b318a73759b8bacc0f";
+  assert.equal(await getCatalogCacheKey(input), historical);
+  assert.equal(await createCatalogCacheKey()(input), historical);
+  assert.equal(await createCatalogCacheKey(DEFAULT_PROVIDER_ID)(input), historical);
+  const custom = await createCatalogCacheKey(CUSTOM_PROVIDER_ID)(input);
+  assert.match(custom!, /^v1:[a-f0-9]{64}$/);
+  assert.notEqual(custom, historical);
+  assert.equal(await provider({ id: CUSTOM_PROVIDER_ID }).getCatalogCacheKey!(input), custom);
+  assert.equal(await provider().getCatalogCacheKey!(input), historical);
+  assert.notEqual(await createCatalogCacheKey("another-provider")(input), custom);
+  // Wrapper launches still fall back to host-owned per-target discovery for either ID.
+  for (const id of [DEFAULT_PROVIDER_ID, CUSTOM_PROVIDER_ID]) {
+    assert.equal(await createCatalogCacheKey(id)({
+      ...input, launch: { ...input.launch, command: "/opt/bin/custom-wrapper" },
+    }), undefined);
+  }
 });
 
 test("environment order is irrelevant and inputs are not mutated", async () => {
