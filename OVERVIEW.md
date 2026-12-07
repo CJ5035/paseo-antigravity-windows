@@ -41,6 +41,16 @@ Live-update semantics:
 - Lowering the silence timeout keeps the currently accumulated silence window and triggers on the next poll if elapsed silence already meets the new threshold.
 - Parameter changes are edited as a draft with explicit Save changes and Reset defaults (`300s / 3`) actions and revision-conflict protection across clients. If the stored settings file is ever invalid, it is preserved without silent overwrite and can be recovered via Reset to defaults.
 
+### Plugin settings: Paseo MCP lazy proxy
+
+An opt-in workaround, off by default, for `agy acp` loading every session-injected MCP tool eagerly and silently dropping the largest ones once the shared tool budget is exceeded ([antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530)). Settings are stored per daemon host (`mcp-lazy-proxy`) and are read only when a session is created or reconnected; an open session keeps its tool list.
+
+- Only the `paseo` MCP server that Paseo itself injects is proxied. Other MCP servers pass through unchanged.
+- A short, editable list of tools stays listed under their own names (by default eight Paseo orchestration tools; tools from other plugins are never assumed). Every other tool is reached through `tool_search` and `tool_call`.
+- Each proxied call is still approved one at a time, shown as the real `paseo.<tool>` with exactly the arguments that will be forwarded, in the approval card, the timeline and history replay. A `tool_call` approval never offers a lasting option, and an approved call is never redirected to a different tool.
+- The proxy runs inside the plugin process, one loopback listener per session with a random secret, and closes with that session. It forwards each call once and never retries.
+- Reaching a deferred tool costs an extra `tool_search` round trip. This greatly lowers the risk of dropped tools but cannot rule it out, because the budget is shared with skills, plugins and other MCP servers. Turn it off once upstream fixes the issue.
+
 ### Three recovery gates
 
 1. Count silence only with one unresolved prompt, no foreground tools, no approvals, no replay and no user Stop. Live thought/text output restarts the window; sleep/clock jumps rebase it. `run_command` background-task output / `IsDaemon`, `invoke_subagent` and `schedule` create separate background guards, even when the launcher reports completion. SDK-deferred/steered turns are excluded.

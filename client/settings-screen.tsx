@@ -18,15 +18,21 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  DIRECT_TOOLS_MAX,
   MAX_CONTINUATIONS_MAX,
   MAX_CONTINUATIONS_MIN,
+  MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   STALL_TIMEOUT_SECONDS_MAX,
   STALL_TIMEOUT_SECONDS_MIN,
+  type McpLazyProxySettings,
   type ParseIntResult,
   type StallRecoverySettings,
+  type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
+  mcpLazyProxySettings,
+  parseDirectTools,
   parseMaxContinuations,
   parseStallTimeoutSeconds,
   stallRecoverySettings,
@@ -608,11 +614,309 @@ function StallRecoverySection({ settings, ...props }: StallRecoverySectionProps)
   );
 }
 
+interface McpProxyReadyViewProps extends PluginSurfaceProps {
+  values: McpLazyProxySettings;
+  revision: string;
+  saving: boolean;
+  saveError: string | null;
+  save(values: McpLazyProxySettings, revision: string): Promise<boolean>;
+  reload(): Promise<void>;
+}
+
+const listText = (names: readonly string[]) => names.join(", ");
+
+function McpProxyReadyView({
+  theme,
+  layout,
+  values,
+  revision,
+  saving,
+  saveError,
+  save,
+  reload,
+}: McpProxyReadyViewProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+  const inputRef = useRef<SettingsInputHandle>(null);
+  const savedText = listText(values.directTools);
+  const [draft, setDraft] = useState(savedText);
+  // A dirty draft keeps the revision it started from, so the host reports a conflict
+  // instead of overwriting another client's change.
+  const [draftRevision, setDraftRevision] = useState(revision);
+  const [syncTick, setSyncTick] = useState(0);
+  const forceSyncRef = useRef(false);
+  const prevSavedRef = useRef(savedText);
+  const prevEnabledRef = useRef(values.enabled);
+
+  const parsed = useMemo(() => parseDirectTools(draft), [draft]);
+
+  useEffect(() => {
+    // Follow the saved list unless the user is in the middle of an edit. The input is
+    // remounted with the saved list when the proxy is switched back on, so a draft left
+    // from before must not stay behind it.
+    const clean = parsed.ok && listText(parsed.value) === prevSavedRef.current;
+    const justEnabled = !prevEnabledRef.current && values.enabled;
+    prevEnabledRef.current = values.enabled;
+    if (forceSyncRef.current || clean || justEnabled) {
+      forceSyncRef.current = false;
+      setDraft(savedText);
+      setDraftRevision(revision);
+      inputRef.current?.replaceText(savedText);
+    }
+    prevSavedRef.current = savedText;
+  }, [savedText, revision, syncTick, values.enabled]);
+
+  const error = parsed.ok
+    ? null
+    : parsed.reason === "name"
+      ? t("mcpErrName", { name: parsed.name })
+      : t("mcpErrCount", { max: DIRECT_TOOLS_MAX });
+  const hasChanges = !parsed.ok || listText(parsed.value) !== savedText;
+  const canSave = !saving && parsed.ok && hasChanges;
+  const isDefault = !hasChanges && savedText === listText(MCP_LAZY_PROXY_DEFAULTS.directTools);
+
+  const handleToggleEnabled = async (nextEnabled: boolean) => {
+    const ok = await save({ ...values, enabled: nextEnabled }, revision);
+    if (ok) {
+      toast.show(nextEnabled ? t("mcpEnabledToast") : t("mcpDisabledToast"), {
+        variant: "success",
+      });
+    }
+  };
+
+  const saveList = async (
+    directTools: string[],
+    from: string,
+    message: string,
+    variant: "success" | "info",
+  ) => {
+    const ok = await save({ enabled: values.enabled, directTools }, from);
+    if (ok) {
+      forceSyncRef.current = true;
+      setSyncTick((n) => n + 1);
+      toast.show(message, { variant });
+    }
+  };
+
+  const handleReload = async () => {
+    forceSyncRef.current = true;
+    await reload();
+    setSyncTick((n) => n + 1);
+  };
+
+  const button = (primary: boolean, disabled: boolean) => ({
+    backgroundColor: primary && !disabled ? theme.colors.accent : primary ? theme.colors.surface2 : theme.colors.surface1,
+    borderWidth: primary ? 0 : 1,
+    borderColor: theme.colors.border,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    borderRadius: 8,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    opacity: !primary && disabled ? 0.5 : 1,
+  });
+
+  return (
+    <View style={{ gap: layout.compact ? 12 : 16 }}>
+      <SettingsSection title={t("mcpSectionTitle")}>
+        <SettingsCard>
+          <SettingsSwitch
+            label={t("mcpEnableLabel")}
+            hint={t("mcpEnableHint")}
+            value={values.enabled}
+            disabled={saving}
+            onValueChange={(next) => void handleToggleEnabled(next)}
+          />
+          {values.enabled ? (
+            <SettingsInput
+              ref={inputRef}
+              label={t("mcpDirectLabel")}
+              hint={t("mcpDirectHint", { max: DIRECT_TOOLS_MAX })}
+              initialValue={savedText}
+              placeholder={listText(MCP_LAZY_PROXY_DEFAULTS.directTools)}
+              error={error}
+              disabled={saving}
+              onChangeText={setDraft}
+            />
+          ) : null}
+          {values.enabled ? (
+            <SettingsRow label={t("mcpActionsLabel")} hint={t("mcpActionsHint")}>
+              <View
+                style={{
+                  flexDirection: layout.compact ? "column" : "row",
+                  gap: 8,
+                  marginTop: 8,
+                }}
+              >
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: !canSave }}
+                  disabled={!canSave}
+                  onPress={() => {
+                    if (parsed.ok)
+                      void saveList(parsed.value, draftRevision, t("mcpSavedToast"), "success");
+                  }}
+                  style={button(true, !canSave)}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{
+                      color: canSave ? theme.colors.accentForeground : theme.colors.foregroundMuted,
+                      fontSize: 13,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {saving ? t("savingButton") : t("saveButton")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ disabled: saving || isDefault }}
+                  disabled={saving || isDefault}
+                  onPress={() =>
+                    void saveList(
+                      [...MCP_LAZY_PROXY_DEFAULTS.directTools],
+                      revision,
+                      t("mcpResetToast"),
+                      "info",
+                    )
+                  }
+                  style={button(false, saving || isDefault)}
+                >
+                  <Text
+                    accessibilityLanguage={locale}
+                    style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}
+                  >
+                    {t("mcpResetButton")}
+                  </Text>
+                </Pressable>
+              </View>
+            </SettingsRow>
+          ) : null}
+        </SettingsCard>
+      </SettingsSection>
+
+      {saveError ? (
+        <SaveErrorBanner
+          theme={theme}
+          layout={layout}
+          locale={locale}
+          title={t("saveErrorTitle")}
+          error={saveError}
+          reloadLabel={t("reloadButton")}
+          disabled={saving}
+          onReload={() => void handleReload()}
+        />
+      ) : null}
+
+      <Text
+        accessibilityLanguage={locale}
+        style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}
+      >
+        {t("mcpFooterNote")}
+      </Text>
+    </View>
+  );
+}
+
+interface McpProxySectionProps extends PluginSurfaceProps {
+  settings: SettingsState<typeof mcpLazyProxySettingsSchema>;
+}
+
+function McpProxySection({ settings, ...props }: McpProxySectionProps) {
+  const { t, locale } = useTranslation(messages);
+  const toast = useToast();
+
+  if (settings.status === "loading") {
+    return (
+      <SettingsSection title={t("mcpSectionTitle")}>
+        <Loading />
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "error") {
+    return (
+      <SettingsSection title={t("mcpSectionTitle")}>
+        <SettingsCard>
+          <SettingsAction
+            label={t("loadErrorTitle")}
+            hint={settings.error}
+            actionLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onPress={() => void settings.reload()}
+          />
+        </SettingsCard>
+      </SettingsSection>
+    );
+  }
+
+  if (settings.status === "invalid") {
+    const handleResetDefaults = async () => {
+      const ok = await settings.reset();
+      if (ok) {
+        toast.show(t("resetDefaultsToast"), { variant: "success" });
+      }
+    };
+    return (
+      <View style={{ gap: props.layout.compact ? 12 : 16 }}>
+        <SettingsSection title={t("mcpSectionTitle")}>
+          <SettingsCard>
+            <SettingsAction
+              label={t("invalidTitle")}
+              hint={`${t("invalidHint")} (${settings.error})`}
+              actionLabel={t("resetDefaultsButton")}
+              disabled={settings.saving}
+              onPress={() => void handleResetDefaults()}
+            />
+            <SettingsAction
+              label={t("reloadSavedLabel")}
+              hint={t("reloadSavedHint")}
+              actionLabel={t("reloadButton")}
+              disabled={settings.saving}
+              onPress={() => void settings.reload()}
+            />
+          </SettingsCard>
+        </SettingsSection>
+        {settings.saveError ? (
+          <SaveErrorBanner
+            theme={props.theme}
+            layout={props.layout}
+            locale={locale}
+            title={t("resetErrorTitle")}
+            error={settings.saveError}
+            reloadLabel={t("reloadButton")}
+            disabled={settings.saving}
+            onReload={() => void settings.reload()}
+          />
+        ) : null}
+      </View>
+    );
+  }
+
+  return (
+    <McpProxyReadyView
+      {...props}
+      values={settings.values}
+      revision={settings.revision}
+      saving={settings.saving}
+      saveError={settings.saveError}
+      save={settings.save}
+      reload={settings.reload}
+    />
+  );
+}
+
 export function PluginSettingsScreen(props: PluginSurfaceProps) {
   const usageSettings = useSettings(usageQuotaSettings);
   const recoverySettings = useSettings(stallRecoverySettings);
+  const mcpProxySettings = useSettings(mcpLazyProxySettings);
 
-  if (usageSettings.status === "loading" && recoverySettings.status === "loading") {
+  if (
+    usageSettings.status === "loading" &&
+    recoverySettings.status === "loading" &&
+    mcpProxySettings.status === "loading"
+  ) {
     return <Loading />;
   }
 
@@ -620,6 +924,7 @@ export function PluginSettingsScreen(props: PluginSurfaceProps) {
     <View style={{ gap: props.layout.compact ? 16 : 24 }}>
       <UsageQuotaSection {...props} settings={usageSettings} />
       <StallRecoverySection {...props} settings={recoverySettings} />
+      <McpProxySection {...props} settings={mcpProxySettings} />
     </View>
   );
 }

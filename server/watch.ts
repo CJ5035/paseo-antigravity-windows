@@ -79,6 +79,10 @@ const record = (value: unknown): Record<string, unknown> =>
 export class Watch {
   private calls = new Map<Id, Call>();
   private sessions = new Map<string, Session>();
+  /** True while `session/load` history for this native session is still being replayed. */
+  replaying(sessionId: string): boolean {
+    return this.sessions.get(sessionId)?.replay === true;
+  }
   private permissions = new Map<Id, string>();
   private stops = new Map<number, PendingStop>();
   turn?: Turn;

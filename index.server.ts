@@ -1,6 +1,7 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { stallRecoverySettings, usageQuotaSettings } from "./shared/settings";
+import { mcpLazyProxySettings, stallRecoverySettings, usageQuotaSettings } from "./shared/settings";
 import {
+  createMcpProxySettingsStore,
   createRecoverySettingsStore,
   createUsageSettingsStore,
 } from "./server/settings-store";
@@ -13,12 +14,14 @@ export default function contribute(server: PluginServerContext) {
   const usageSettings = server.registerSettings(usageQuotaSettings);
   const usageSettingsStore = createUsageSettingsStore(usageSettings);
   const usage = new Usage({ settingsStore: usageSettingsStore });
+  const mcpProxyStore = createMcpProxySettingsStore(server.registerSettings(mcpLazyProxySettings));
 
   server.registerUsageSource(usage.registration());
-  server.registerProvider(provider({ settingsStore }));
+  server.registerProvider(provider({ settingsStore, mcpProxyStore }));
   return () => {
     usage.dispose();
     settingsStore.dispose();
     usageSettingsStore.dispose();
+    mcpProxyStore.dispose();
   };
 }

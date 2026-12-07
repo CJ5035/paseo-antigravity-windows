@@ -54,6 +54,58 @@ export const stallRecoverySettings = defineSettings({
   schema: stallRecoverySettingsSchema,
 });
 
+// Paseo's own orchestration tools only. A tool contributed by another plugin is never
+// assumed here; users add those themselves. Names missing from a session are skipped.
+export const MCP_LAZY_PROXY_DEFAULTS = {
+  enabled: false,
+  directTools: [
+    "rename_workspace",
+    "create_agent",
+    "send_agent_prompt",
+    "get_agent_status",
+    "list_profiles",
+    "get_agent_activity",
+    "list_agents",
+    "create_workspace",
+  ],
+} as const;
+
+export const DIRECT_TOOLS_MAX = 32;
+// Must match the tool names `tool_call` accepts (`TOOL_NAME` in server/mcp-tools.ts),
+// so any tool reachable through the proxy can also be listed directly.
+export const DIRECT_TOOL_NAME = /^[A-Za-z0-9_.-]{1,128}$/u;
+
+export const mcpLazyProxySettingsSchema = z.object({
+  enabled: z.boolean().default(MCP_LAZY_PROXY_DEFAULTS.enabled),
+  directTools: z
+    .array(z.string().regex(DIRECT_TOOL_NAME))
+    .max(DIRECT_TOOLS_MAX)
+    .default([...MCP_LAZY_PROXY_DEFAULTS.directTools]),
+});
+
+export type McpLazyProxySettings = z.output<typeof mcpLazyProxySettingsSchema>;
+
+export const mcpLazyProxySettings = defineSettings({
+  id: "mcp-lazy-proxy",
+  scope: "host",
+  version: 1,
+  schema: mcpLazyProxySettingsSchema,
+});
+
+export type ParseDirectToolsResult =
+  | { ok: true; value: string[] }
+  | { ok: false; reason: "name"; name: string }
+  | { ok: false; reason: "count" };
+
+/** Names separated by commas or whitespace. Duplicates collapse; order is kept. */
+export function parseDirectTools(raw: string): ParseDirectToolsResult {
+  const names = [...new Set(raw.split(/[\s,]+/).filter(Boolean))];
+  const invalid = names.find((name) => !DIRECT_TOOL_NAME.test(name));
+  if (invalid !== undefined) return { ok: false, reason: "name", name: invalid };
+  if (names.length > DIRECT_TOOLS_MAX) return { ok: false, reason: "count" };
+  return { ok: true, value: names };
+}
+
 export type ParseIntResult =
   | { ok: true; value: number }
   | { ok: false; reason: "required" | "integer" | "range" };

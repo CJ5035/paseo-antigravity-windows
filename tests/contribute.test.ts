@@ -10,12 +10,13 @@ import type { UsageSourceRegistration } from "@getpaseo/plugin/server/usage";
 import type { SettingsDefinition } from "@getpaseo/plugin";
 import contribute from "../index.server.ts";
 import {
+  MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
   USAGE_QUOTA_DEFAULTS,
   type usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
 
-test("contribute registers both host settings, the usage source, and the ACP provider", async () => {
+test("contribute registers the host settings, the usage source, and the ACP provider", async () => {
   const providers: ProviderRegistration[] = [];
   const usageSources: UsageSourceRegistration[] = [];
   const registeredSettings: SettingsDefinition[] = [];
@@ -31,7 +32,9 @@ test("contribute registers both host settings, the usage source, and the ACP pro
         const defaults =
           definition.id === "usage-quota"
             ? { ...USAGE_QUOTA_DEFAULTS }
-            : { ...STALL_RECOVERY_DEFAULTS };
+            : definition.id === "mcp-lazy-proxy"
+              ? { ...MCP_LAZY_PROXY_DEFAULTS }
+              : { ...STALL_RECOVERY_DEFAULTS };
         return {
           read: async () => ({
             status: "ready" as const,
@@ -74,6 +77,7 @@ test("contribute registers both host settings, the usage source, and the ACP pro
     [
       { id: "stall-recovery", scope: "host", version: 1 },
       { id: "usage-quota", scope: "host", version: 1 },
+      { id: "mcp-lazy-proxy", scope: "host", version: 1 },
     ],
   );
 
@@ -108,7 +112,7 @@ test("contribute registers both host settings, the usage source, and the ACP pro
   assert.equal(typeof cleanup, "function");
   assert.equal(unsubscribed, 0);
   await cleanup();
-  assert.equal(unsubscribed, 2);
+  assert.equal(unsubscribed, 3);
   // Disposed usage source never discovers or fetches.
   assert.deepEqual(await usageSource.discover({ kind: "global", launch }), []);
 });

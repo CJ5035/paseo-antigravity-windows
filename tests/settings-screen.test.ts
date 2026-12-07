@@ -4,6 +4,7 @@ import { registerHooks } from "node:module";
 import React, { type ReactElement, type ReactNode } from "react";
 import type { PluginSurfaceProps, SettingsState } from "@getpaseo/plugin/client";
 import type {
+  mcpLazyProxySettingsSchema,
   stallRecoverySettingsSchema,
   usageQuotaSettingsSchema,
 } from "../shared/settings.ts";
@@ -11,9 +12,12 @@ import type {
 // Shared harness state bridged to mocked client modules registered via Node module hooks.
 type MockRecoveryState = SettingsState<typeof stallRecoverySettingsSchema>;
 type MockUsageState = SettingsState<typeof usageQuotaSettingsSchema>;
+type MockMcpState = SettingsState<typeof mcpLazyProxySettingsSchema>;
 interface ClientHarness {
   settingsState: MockRecoveryState;
   usageSettingsState?: MockUsageState;
+  // Defaults to ready and off: one extra switch after the other two sections.
+  mcpSettingsState?: MockMcpState;
   toasts: Array<{ message: string; variant?: string }>;
   locale: string;
 }
@@ -110,6 +114,18 @@ registerHooks({
                 status: "ready",
                 revision: "usage-rev-default",
                 values: { enabled: true },
+                saving: false,
+                saveError: null,
+                save: async () => true,
+                reset: async () => true,
+                reload: async () => {},
+              };
+            }
+            if (definition?.id === "mcp-lazy-proxy") {
+              return harness.mcpSettingsState ?? {
+                status: "ready",
+                revision: "mcp-rev-default",
+                values: { enabled: false, directTools: ["rename_workspace", "create_agent"] },
                 saving: false,
                 saveError: null,
                 save: async () => true,
@@ -350,10 +366,18 @@ test("settings screen renders loading, error, and invalid states including reset
     PluginSettingsScreen: SettingsScreenComponent;
   };
 
-  // 1) both loading renders a single Loading and never pretends defaults are saved.
+  // 1) every section loading renders a single Loading and never pretends defaults are saved.
   g.__paseoClientTestHarness = {
     locale: "en",
     toasts: [],
+    mcpSettingsState: {
+      status: "loading",
+      saving: false,
+      saveError: null,
+      save: async () => false,
+      reset: async () => false,
+      reload: async () => {},
+    },
     usageSettingsState: {
       status: "loading",
       saving: false,
@@ -393,7 +417,7 @@ test("settings screen renders loading, error, and invalid states including reset
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
   const errActions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(errActions.length, 1);
   assert.equal(errActions[0]!.props.hint, "daemon disconnected");
@@ -488,9 +512,11 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
 
   let tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const switches = findAll(tree, (n) => n.type === "SettingsSwitch");
-  assert.equal(switches.length, 2);
+  // usage-quota, stall-recovery, then the lazy-proxy switch (off by default).
+  assert.equal(switches.length, 3);
   assert.equal(switches[0]!.props.value, true);
   assert.equal(switches[1]!.props.value, false);
+  assert.equal(switches[2]!.props.value, false);
   assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
 
   // Toggle stall recovery enabled on -> immediate save with current revision.
@@ -509,7 +535,7 @@ test("settings screen ready state hides inputs when off, validates drafts, saves
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
   const cards = findAll(tree, (n) => n.type === "SettingsCard");
-  assert.equal(cards.length, 2);
+  assert.equal(cards.length, 3);
   assert.deepEqual(
     cards[0]!.children.map((c) => (typeof c === "string" ? c : c.type)),
     ["SettingsSwitch"],
@@ -614,7 +640,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   let tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
 
   g.__paseoClientTestHarness = {
     locale: "en",
@@ -640,7 +666,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
   assert.equal(findAll(tree, (n) => n.type === "Loading").length, 1);
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
 
   // 2) Usage error branch shows reload action while stall-recovery remains usable.
   g.__paseoClientTestHarness = {
@@ -669,7 +695,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
   const usageErrAction = findAll(tree, (n) => n.type === "SettingsAction")[0]!;
   assert.equal(usageErrAction.props.hint, "usage store unreachable");
   (usageErrAction.props.onPress as () => void)();
@@ -764,7 +790,7 @@ test("usage quota section toggles independently and handles error, saveError, fa
     },
   };
   tree = renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
-  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 1);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsSwitch").length, 2);
   const actions = findAll(tree, (n) => n.type === "SettingsAction");
   assert.equal(actions.length, 2);
   await (actions[0]!.props.onPress as () => Promise<void>)();
@@ -772,4 +798,149 @@ test("usage quota section toggles independently and handles error, saveError, fa
   const reloadBannerBtn = findAll(tree, (n) => n.type === "Pressable")[0]!;
   (reloadBannerBtn.props.onPress as () => void)();
   assert.equal(usageReloads, 3);
+});
+
+test("lazy proxy section toggles, validates the direct tool list, saves it and restores defaults", async () => {
+  const { PluginSettingsScreen } = (await import(SETTINGS_SCREEN_PATH)) as {
+    PluginSettingsScreen: SettingsScreenComponent;
+  };
+  const { MCP_LAZY_PROXY_DEFAULTS } = await import("../shared/settings.ts");
+  const renderer = createRenderer();
+  const saved: Array<{ values: unknown; revision: string }> = [];
+  const mcp = (values: { enabled: boolean; directTools: string[] }, revision: string, ok = true): MockMcpState => ({
+    status: "ready", revision, values, saving: false, saveError: null,
+    save: async (next, rev) => {
+      saved.push({ values: next, revision: rev });
+      return ok;
+    },
+    reset: async () => true,
+    reload: async () => {},
+  });
+  const recoveryOff: MockRecoveryState = {
+    status: "ready", revision: "rev-1", saving: false, saveError: null,
+    values: { enabled: false, stallTimeoutSeconds: 300, maxContinuations: 3 },
+    save: async () => true, reset: async () => true, reload: async () => {},
+  };
+  const render = () => renderer.render(React.createElement(PluginSettingsScreen, surfaceProps));
+  const lazySwitch = (tree: VNode[]) => findAll(tree, (n) => n.type === "SettingsSwitch")[2]!;
+  const input = (tree: VNode[]) => findAll(tree, (n) => n.type === "SettingsInput")[0]!;
+  const buttons = (tree: VNode[]) => findAll(tree, (n) => n.type === "Pressable");
+
+  // Off: only the switch, with the upstream-issue wording and no absolute promise.
+  g.__paseoClientTestHarness = { locale: "en", toasts: [], settingsState: recoveryOff,
+    mcpSettingsState: mcp({ enabled: false, directTools: ["rename_workspace"] }, "m-1") };
+  let tree = render();
+  assert.equal(lazySwitch(tree).props.label, "Proxy the injected Paseo MCP tools");
+  assert.match(String(lazySwitch(tree).props.hint), /greatly lowers the risk .* cannot rule it out/);
+  assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
+  assert.equal(buttons(tree).length, 0);
+  assert.ok(textContent(tree).includes("never offers a lasting approval"));
+  await (lazySwitch(tree).props.onValueChange as (v: boolean) => Promise<void>)(true);
+  assert.deepEqual(saved[0], { values: { enabled: true, directTools: ["rename_workspace"] }, revision: "m-1" });
+  assert.match(g.__paseoClientTestHarness.toasts[0]!.message, /enabled for new sessions/);
+
+  // On: the saved list is editable; nothing to save until it changes.
+  g.__paseoClientTestHarness.mcpSettingsState = mcp({ enabled: true, directTools: ["rename_workspace"] }, "m-2");
+  tree = render();
+  assert.equal(input(tree).props.initialValue, "rename_workspace");
+  assert.match(String(input(tree).props.hint), /up to 32/);
+  assert.equal(buttons(tree).length, 2);
+  assert.equal(buttons(tree)[0]!.props.disabled, true);
+  assert.equal(buttons(tree)[1]!.props.disabled, false);
+
+  (input(tree).props.onChangeText as (s: string) => void)("rename_workspace, bad/name");
+  tree = render();
+  assert.match(String(input(tree).props.error), /"bad\/name" is not a valid tool name\. Use letters, digits, underscores, dots and hyphens, up to 128 characters\./);
+  assert.equal(buttons(tree)[0]!.props.disabled, true);
+  (input(tree).props.onChangeText as (s: string) => void)(Array.from({ length: 33 }, (_, i) => `tool_${i}`).join(" "));
+  tree = render();
+  assert.match(String(input(tree).props.error), /At most 32 tools/);
+
+  // A valid edit saves the normalized list against the revision the draft started from.
+  (input(tree).props.onChangeText as (s: string) => void)("paseo_progress,  create_agent\nrename_workspace paseo_progress");
+  g.__paseoClientTestHarness.mcpSettingsState = mcp({ enabled: true, directTools: ["rename_workspace"] }, "m-3");
+  tree = render();
+  assert.equal(input(tree).props.error, null);
+  assert.equal(buttons(tree)[0]!.props.disabled, false);
+  (buttons(tree)[0]!.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(saved[1], {
+    values: { enabled: true, directTools: ["paseo_progress", "create_agent", "rename_workspace"] },
+    revision: "m-2",
+  });
+  assert.match(g.__paseoClientTestHarness.toasts[1]!.message, /Direct tool list saved/);
+  g.__paseoClientTestHarness.mcpSettingsState = mcp(
+    { enabled: true, directTools: ["paseo_progress", "create_agent", "rename_workspace"] }, "m-4");
+  tree = render();
+  const handle = (input(tree).props.ref as { current: { getText(): string } }).current;
+  assert.equal(handle.getText(), "paseo_progress, create_agent, rename_workspace");
+  assert.equal(buttons(tree)[0]!.props.disabled, true);
+
+  // Restore defaults; once saved there is nothing left to reset.
+  (buttons(tree)[1]!.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(saved[2], {
+    values: { enabled: true, directTools: [...MCP_LAZY_PROXY_DEFAULTS.directTools] },
+    revision: "m-4",
+  });
+  assert.equal(g.__paseoClientTestHarness.toasts[2]!.variant, "info");
+  g.__paseoClientTestHarness.mcpSettingsState = mcp(
+    { enabled: true, directTools: [...MCP_LAZY_PROXY_DEFAULTS.directTools] }, "m-5", false);
+  tree = render();
+  assert.equal(handle.getText(), MCP_LAZY_PROXY_DEFAULTS.directTools.join(", "));
+  assert.equal(buttons(tree)[1]!.props.disabled, true);
+
+  // A rejected save shows no success toast and surfaces the host error with a reload.
+  (input(tree).props.onChangeText as (s: string) => void)("list_agents");
+  tree = render();
+  g.__paseoClientTestHarness.toasts = [];
+  (buttons(tree)[0]!.props.onPress as () => void)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(g.__paseoClientTestHarness.toasts.length, 0);
+  g.__paseoClientTestHarness.mcpSettingsState = {
+    ...g.__paseoClientTestHarness.mcpSettingsState!, saveError: "Revision conflict" };
+  tree = render();
+  assert.ok(textContent(tree).includes("Could not save settings"));
+  assert.ok(textContent(tree).includes("Revision conflict"));
+
+  // Switching the proxy off and on remounts the input with the saved list; a draft typed
+  // before must not stay behind it and get saved unseen.
+  g.__paseoClientTestHarness.mcpSettingsState = mcp({ enabled: true, directTools: ["rename_workspace"] }, "m-6");
+  const remount = createRenderer();
+  const again = () => remount.render(React.createElement(PluginSettingsScreen, surfaceProps));
+  tree = again();
+  (input(tree).props.onChangeText as (s: string) => void)("rename_workspace, create_agent");
+  tree = again();
+  assert.equal(buttons(tree)[0]!.props.disabled, false);
+  g.__paseoClientTestHarness.mcpSettingsState = mcp({ enabled: false, directTools: ["rename_workspace"] }, "m-7");
+  tree = again();
+  assert.equal(findAll(tree, (n) => n.type === "SettingsInput").length, 0);
+  g.__paseoClientTestHarness.mcpSettingsState = mcp({ enabled: true, directTools: ["rename_workspace"] }, "m-8");
+  tree = again();
+  assert.equal(input(tree).props.initialValue, "rename_workspace");
+  assert.equal(input(tree).props.error, null);
+  assert.equal(buttons(tree)[0]!.props.disabled, true);
+
+  // Error and invalid states offer reload and reset, in Chinese when the client is.
+  let reloaded = 0;
+  g.__paseoClientTestHarness = { locale: "zh-CN", toasts: [], settingsState: recoveryOff, mcpSettingsState: {
+    status: "error", error: "daemon disconnected", saving: false, saveError: null,
+    save: async () => false, reset: async () => false, reload: async () => { reloaded++; } } };
+  tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  assert.ok(findAll(tree, (n) => n.type === "SettingsSection").some((n) => n.props.title === "Paseo MCP 延迟代理"));
+  const errorAction = findAll(tree, (n) => n.type === "SettingsAction")[0]!;
+  assert.equal(errorAction.props.hint, "daemon disconnected");
+  (errorAction.props.onPress as () => void)();
+  assert.equal(reloaded, 1);
+  let resets = 0;
+  g.__paseoClientTestHarness.mcpSettingsState = { status: "invalid", revision: "bad", error: "directTools: invalid",
+    saving: false, saveError: null, save: async () => false, reset: async () => { resets++; return true; }, reload: async () => {} };
+  tree = createRenderer().render(React.createElement(PluginSettingsScreen, surfaceProps));
+  const invalidActions = findAll(tree, (n) => n.type === "SettingsAction");
+  assert.equal(invalidActions.length, 2);
+  assert.match(String(invalidActions[0]!.props.hint), /directTools: invalid/);
+  await (invalidActions[0]!.props.onPress as () => Promise<void>)();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(resets, 1);
+  assert.equal(g.__paseoClientTestHarness.toasts.length, 1);
 });

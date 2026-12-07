@@ -1,8 +1,11 @@
 import type { PluginSettings, PluginSettingsState } from "@getpaseo/plugin/server";
 import {
+  MCP_LAZY_PROXY_DEFAULTS,
   STALL_RECOVERY_DEFAULTS,
+  type McpLazyProxySettings,
   type StallRecoverySettings,
   type UsageQuotaSettings,
+  type mcpLazyProxySettingsSchema,
   type stallRecoverySettingsSchema,
   type usageQuotaSettingsSchema,
 } from "../shared/settings";
@@ -11,6 +14,9 @@ export type StallRecoverySettingsHandle = PluginSettings<typeof stallRecoverySet
 export type StallRecoverySettingsState = PluginSettingsState<typeof stallRecoverySettingsSchema>;
 export type UsageQuotaSettingsHandle = PluginSettings<typeof usageQuotaSettingsSchema>;
 export type UsageQuotaSettingsState = PluginSettingsState<typeof usageQuotaSettingsSchema>;
+
+export type McpLazyProxySettingsHandle = PluginSettings<typeof mcpLazyProxySettingsSchema>;
+export type McpLazyProxySettingsState = PluginSettingsState<typeof mcpLazyProxySettingsSchema>;
 
 export type UsageSettingsSnapshot =
   | { status: "ready"; values: UsageQuotaSettings }
@@ -21,6 +27,13 @@ export interface RecoverySettingsStore {
   get(): StallRecoverySettings;
   ready(): Promise<StallRecoverySettings>;
   onChange(listener: (values: StallRecoverySettings) => void): () => void;
+  dispose(): void;
+}
+
+/** Read once per session open; a live session never changes its tool interface. */
+export interface McpProxySettingsStore {
+  get(): McpLazyProxySettings;
+  ready(): Promise<McpLazyProxySettings>;
   dispose(): void;
 }
 
@@ -103,6 +116,53 @@ export function createRecoverySettingsStore(
       if (disposed) return;
       disposed = true;
       listeners.clear();
+      try {
+        void unsubscribe();
+      } catch {
+        // Ignore cleanup failures during plugin teardown.
+      }
+    },
+  };
+}
+
+export function createMcpProxySettingsStore(
+  handle: McpLazyProxySettingsHandle,
+): McpProxySettingsStore {
+  // Off until the host reports saved settings, and off again if they become invalid.
+  const off: McpLazyProxySettings = {
+    enabled: false,
+    directTools: [...MCP_LAZY_PROXY_DEFAULTS.directTools],
+  };
+  let current = off;
+  let disposed = false;
+  let receivedUpdate = false;
+  const apply = (state: McpLazyProxySettingsState) => {
+    current = state.status === "ready"
+      ? { enabled: state.values.enabled, directTools: [...state.values.directTools] }
+      : off;
+  };
+  const unsubscribe = handle.subscribe((state) => {
+    if (disposed) return;
+    receivedUpdate = true;
+    apply(state);
+  });
+  const initialRead = Promise.resolve()
+    .then(() => handle.read())
+    .then((state) => {
+      if (!disposed && !receivedUpdate) apply(state);
+      return current;
+    })
+    .catch(() => current);
+  return {
+    get() {
+      return current;
+    },
+    ready() {
+      return initialRead;
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
       try {
         void unsubscribe();
       } catch {

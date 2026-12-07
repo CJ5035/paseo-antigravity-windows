@@ -23,12 +23,31 @@ import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery"
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
 import {
   createRecoverySettingsStore,
+  type McpProxySettingsStore,
   type RecoverySettingsStore,
   type StallRecoverySettingsHandle,
 } from "./settings-store";
+import { createMcpProxy, MetaToolCollision, paseoUpstream, type McpProxy } from "./mcp-proxy";
+import { ambiguousServer } from "./mcp-tools";
 
 // Capture diagnostics per request object so reused IDs cannot inherit old failures.
-interface RequestState { failure?: string; sessionId?: string }
+interface RequestState {
+  failure?: string;
+  sessionId?: string;
+  /** A `session.open` that has not settled; "proxied" when it may get the Paseo MCP proxy. */
+  open?: "plain" | "proxied";
+  /** The session's Paseo MCP proxy, until the transport that owns its lifetime exists. */
+  proxy?: McpProxy;
+  proxyOwned?: boolean;
+}
+/** How a session's proxy start ended: the proxy, or why the session opens without one. */
+interface ProxyStart {
+  proxy?: McpProxy;
+  note?: string;
+  /** Paseo itself has a tool named like a meta-tool. */
+  upstreamOwnsNames?: boolean;
+}
+type SessionOpen = Extract<ProviderInput, { type: "session.open" }>;
 
 export function provider(
   testOptions: {
@@ -36,6 +55,10 @@ export function provider(
     recovery?: RecoveryOptions;
     settings?: StallRecoverySettingsHandle;
     settingsStore?: RecoverySettingsStore;
+    // Opt-in Paseo MCP lazy proxy. Absent or disabled leaves session.open untouched.
+    mcpProxyStore?: McpProxySettingsStore;
+    // Explicit dependency injection for a proxy that cannot start, never a daemon setting.
+    createMcpProxy?: typeof createMcpProxy;
     // Test-only time scale override for converting stallTimeoutSeconds to ms.
     stallMsFromSeconds?: (seconds: number) => number;
     closeTimeoutMs?: number;
@@ -165,6 +188,30 @@ export function provider(
       await (testOptions.checkVersion ?? checkCliVersion)(launch);
       const scope = new AsyncLocalStorage<Context & { request?: RequestState }>();
       const owned = new Set<OwnedTransport>();
+      const proxies = new Set<McpProxy>();
+      const releaseProxy = (proxy: McpProxy) => {
+        proxies.delete(proxy);
+        return proxy.close();
+      };
+      const mcpProxyStore = testOptions.mcpProxyStore;
+      // The store reads as off until loaded, so a slow or stuck first read only delays the
+      // proxy; it must not hold up the provider.
+      if (mcpProxyStore) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([
+          mcpProxyStore.ready(),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, 2000);
+            timer.unref();
+          }),
+        ]);
+        clearTimeout(timer);
+      }
+      // While a session's open waits for its proxy to listen, later requests for that
+      // session wait too, so they reach the SDK in the order they were sent.
+      const opening = new Map<string, Promise<void>>();
+      // Proxies that are still reading the upstream list; closing the provider stops them.
+      const starting = new Set<{ controller: AbortController; done: Promise<ProxyStart> }>();
       const listeners = new Set<(e: ProviderEvent) => void>();
       const transports = new Map<string, OwnedTransport>();
       const failures = new Map<string, string>();
@@ -234,6 +281,51 @@ export function provider(
         offSettings?.();
         if (ownsStore) store?.dispose();
       };
+      const mcpProxyNotice = (sessionId: string, title: string) => emit({ type: "session.notice",
+        sessionId, notice: { id: "antigravity-mcp-proxy", severity: "warning", title } });
+      /** Set only for an open that gets the proxy path: setting on, and Paseo's own server. */
+      const mcpProxyTarget = (input: ProviderInput) => {
+        if (input.type !== "session.open") return;
+        const settings = mcpProxyStore?.get();
+        const upstream = settings?.enabled ? paseoUpstream("paseo", input.config.mcpServers.paseo) : undefined;
+        return settings && upstream ? { settings, upstream } : undefined;
+      };
+      /** Never rejects: without a proxy the session opens exactly as it would with the setting off. */
+      const startMcpProxy = (
+        input: SessionOpen,
+        target: NonNullable<ReturnType<typeof mcpProxyTarget>>,
+      ): Promise<ProxyStart> => {
+        const { sessionId } = input;
+        const inactive = "The Paseo MCP lazy proxy is inactive for this session: ";
+        const other = ambiguousServer(Object.keys(input.config.mcpServers));
+        // Its tools share agy's wire names with the meta-tools, so a call could not be
+        // attributed. Leave this session unproxied.
+        if (other !== undefined)
+          return Promise.resolve({ note: `${inactive}the MCP server "${other}" makes its tool names ambiguous.` });
+        const server = input.config.mcpServers.paseo;
+        const controller = new AbortController();
+        const done = (testOptions.createMcpProxy ?? createMcpProxy)({
+          upstream: target.upstream,
+          headers: "headers" in server ? server.headers : undefined,
+          directTools: target.settings.directTools,
+          signal: controller.signal,
+          // Counts only; never tool names, the session's address or credentials.
+          onExposure: exposure => console.log("[antigravity:mcp-proxy]", JSON.stringify({
+            sessionId, direct: exposure.direct.length, deferred: exposure.deferred,
+            overflow: exposure.overflow.length, shadowed: exposure.shadowed.length })),
+          onShadowed: names => mcpProxyNotice(sessionId,
+            `A Paseo tool named ${names.join(" and ")} appeared after this session started and is hidden in it. Reconnect the session to use it.`),
+        }).then((proxy): ProxyStart => {
+          proxies.add(proxy);
+          return { proxy };
+        }, (error): ProxyStart => error instanceof MetaToolCollision
+          ? { upstreamOwnsNames: true, note: `${inactive}a Paseo tool is already named ${error.names.join(" and ")}.` }
+          : { note: "The Paseo MCP lazy proxy could not start. This session uses the full Paseo tool list." });
+        const entry = { controller, done };
+        starting.add(entry);
+        void done.then(() => starting.delete(entry));
+        return done;
+      };
       const shim = runAcpProvider({
         id: "better-paseo-antigravity",
         label: "Better Paseo Antigravity",
@@ -289,6 +381,13 @@ export function provider(
           );
           if (context.sessionId) transports.set(context.sessionId, transport);
           owned.add(transport);
+          // The proxy lives exactly as long as the agy process that was told its address:
+          // close, cancel-retire, crash and plugin shutdown all end here.
+          const proxy = context.request?.proxy;
+          if (proxy && context.request) {
+            context.request.proxyOwned = true;
+            void transport.finished.then(() => releaseProxy(proxy));
+          }
           void transport.finished.then(() => {
             owned.delete(transport);
             for (const [id, stop] of stops)
@@ -315,6 +414,9 @@ export function provider(
         if ((e.type === "request.completed" || e.type === "request.failed" ||
             e.type === "catalog" || e.type === "sessions" || e.type === "session.ready") &&
             typeof e.requestId === "string") {
+          // An open that settled before any agy process started leaves nothing to own its proxy.
+          const settled = requests.get(e.requestId);
+          if (settled?.proxy && !settled.proxyOwned) void releaseProxy(settled.proxy);
           requests.delete(e.requestId);
           settleStop(e.requestId);
         }
@@ -395,15 +497,38 @@ export function provider(
             listeners.delete(l);
           };
         },
-        send(input: ProviderInput, automatic = false) {
+        send(input: ProviderInput, automatic = false): Promise<void> {
           if (closed) return Promise.reject(new Error("Provider is closed."));
           const requestId = "requestId" in input && typeof input.requestId === "string"
             ? input.requestId : undefined;
+          const target = mcpProxyTarget(input);
+          if (input.type === "session.open") {
+            // The SDK registers a session only when its open has finished, and until then it
+            // admits a second open of the same ID. A proxied session must have one runtime,
+            // so its ID is taken from the moment its open is received.
+            const opens = [...requests.values()].filter(r => r.open && r.sessionId === input.sessionId);
+            if (opens.some(r => r.open === "proxied") || (target && opens.length))
+              return Promise.reject(new Error(`Session already exists: ${input.sessionId}`));
+          }
+          const gatedSession = "sessionId" in input ? input.sessionId : undefined;
+          const gate = gatedSession === undefined ? undefined : opening.get(gatedSession);
+          if (gate) {
+            // Only the dispatch waits. The request ID is taken now, as for any request.
+            if (requestId !== undefined && requests.has(requestId))
+              return Promise.reject(new Error("Request ID is already in use."));
+            const held: RequestState = { sessionId: gatedSession };
+            if (requestId !== undefined) requests.set(requestId, held);
+            return gate.then(() => {
+              if (requestId !== undefined && requests.get(requestId) === held) requests.delete(requestId);
+              return connection.send(input, automatic);
+            });
+          }
           if (requestId !== undefined && requests.has(requestId))
             return Promise.reject(new Error("Request ID is already in use."));
           if (!automatic) recovery.userInput(input);
           const reservation: RequestState = {
             sessionId: "sessionId" in input ? input.sessionId : undefined,
+            ...(input.type === "session.open" ? { open: target ? "proxied" as const : "plain" as const } : {}),
           };
           // Capture identity before dispatch. Admission is async but immediate;
           // its rejection rolls back only this provisional Stop token. Request
@@ -438,6 +563,7 @@ export function provider(
                   cwd: input.config.cwd,
                   env: input.config.env,
                   sessionId: input.sessionId,
+                  mcpServerNames: Object.keys(input.config.mcpServers),
                 }
               : {
                   // sessions.cwd is an ACP query filter, not a launch directory.
@@ -446,6 +572,50 @@ export function provider(
                 };
           if (requestId !== undefined) requests.set(requestId, reservation);
           try {
+            // Only an open that needs a proxy waits; every other request, and every request
+            // while the setting is off, keeps its original synchronous dispatch.
+            if (target) {
+              const open = input as SessionOpen;
+              let admitted!: () => void;
+              const waiting = new Promise<void>(resolve => { admitted = resolve; });
+              opening.set(open.sessionId, waiting);
+              const admit = () => {
+                if (opening.get(open.sessionId) === waiting) opening.delete(open.sessionId);
+                admitted();
+              };
+              return startMcpProxy(open, target).then(started => {
+                if (closed) {
+                  if (started.proxy) void releaseProxy(started.proxy);
+                  throw new Error("Provider is closed.");
+                }
+                let sent: Promise<void>;
+                try {
+                  if (started.proxy) {
+                    reservation.proxy = started.proxy;
+                    const paseo = open.config.mcpServers.paseo;
+                    sent = scope.run({ ...context, metaTools: "proxy", request: reservation },
+                      () => core.send({ ...open,
+                        config: { ...open.config, mcpServers: { ...open.config.mcpServers,
+                          paseo: { ...paseo, url: started.proxy!.url, headers: started.proxy!.headers } } },
+                      } as SessionOpen));
+                  } else sent = scope.run({ ...context, request: reservation,
+                    ...(started.upstreamOwnsNames ? { metaTools: "upstream" as const } : {}) },
+                    () => core.send(open));
+                } finally {
+                  // The SDK has admitted or refused the open by now.
+                  admit();
+                }
+                // Said only once the SDK has taken the open: a refused one must not leave a
+                // notice on the session that already has this ID.
+                const { note } = started;
+                return note === undefined ? sent : sent.then(() => mcpProxyNotice(open.sessionId, note));
+              }).catch(error => {
+                admit();
+                if (reservation.proxy && !reservation.proxyOwned) void releaseProxy(reservation.proxy);
+                rollbackStop();
+                throw error;
+              });
+            }
             return scope.run({ ...context, request: reservation }, () => core.send(input)).catch(error => {
               if (replacement) forgetReplacement(replacement.sessionId, replacement.id);
               rollbackStop();
@@ -464,6 +634,11 @@ export function provider(
             recovery.close();
             off();
             listeners.clear();
+            // A proxy still reading the upstream list is stopped now, not left to finish
+            // after this returns. Nothing is awaited before the SDK is closed: a request
+            // queued just before this call must not be dispatched first.
+            for (const { controller } of starting) controller.abort();
+            const stopped = Promise.all([...starting].map(({ done }) => done));
             let timer: ReturnType<typeof setTimeout> | undefined;
             const graceful = core.close();
             try {
@@ -481,8 +656,11 @@ export function provider(
               /* force cleanup also runs when graceful close fails */
             } finally {
               clearTimeout(timer);
+              await stopped;
               await Promise.allSettled([...owned].map((t) => t.close()));
+              await Promise.allSettled([...proxies].map((p) => p.close()));
               owned.clear();
+              proxies.clear();
               transports.clear();
               failures.clear();
               replacements.clear();

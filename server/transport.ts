@@ -9,11 +9,21 @@ import { stopProcessGroup } from "./process-group";
 import { ToolResultMapper } from "./tool-results";
 import { LoadBoundary } from "./load-boundary";
 import { JOB_SETUP_FAILED, JOB_START_FAILED, windowsJobLaunch } from "./windows-job";
+import { MetaToolCalls } from "./meta-tool-calls";
+import { ambiguousServer } from "./mcp-tools";
 
 export interface Context {
   cwd: string;
   env: Readonly<Record<string, string>>;
   sessionId?: string;
+  /** The MCP server names this session was opened with. */
+  mcpServerNames?: readonly string[];
+  /**
+   * Whose tools the wire names of `tool_search` and `tool_call` are in this session: the lazy
+   * proxy's when the session's `paseo` server is the proxy, the upstream's when Paseo itself
+   * was found to have tools of those names. Unset when neither is known.
+   */
+  metaTools?: "proxy" | "upstream";
 }
 export interface OwnedTransport {
   stream: AcpStream;
@@ -143,6 +153,17 @@ export function createTransport(
     sentinel.once("end", exitedTree).once("close", exitedTree).once("error", exitedTree).resume();
   }
   const toolResults = new ToolResultMapper();
+  const metaToolCalls = new MetaToolCalls();
+  // With a server such as `paseo_tool` the wire name does not say whose call it is, and
+  // where Paseo has its own tool of that name a recorded call may well be that tool's.
+  const metaToolsAmbiguous = context.metaTools === "upstream" ||
+    ambiguousServer(context.mcpServerNames ?? []) !== undefined;
+  // A session with the proxy owns the meta-tool names from before agy starts. Without it,
+  // an approval that can still be answered is never rewritten from a guess; only replayed
+  // history rows are, because they do not say whether the proxy was on and must stay
+  // readable after the setting is turned off.
+  const restoreMetaTool = (nativeSessionId: string, permission: boolean) => !metaToolsAmbiguous &&
+    (context.metaTools === "proxy" || (!permission && watch.replaying(nativeSessionId)));
   const loadBoundary = new LoadBoundary();
   let boundaryPending = false;
   let releaseBoundary: (() => void) | undefined;
@@ -201,6 +222,7 @@ export function createTransport(
       }
       releaseBoundary?.();
       toolResults.clear();
+      metaToolCalls.clear();
       clearInterval(timer);
       clearTimeout(exitTimer);
       // A Web Streams abort/close queues behind an in-flight write. Release it
@@ -258,7 +280,9 @@ export function createTransport(
     controller.error(new Error(message));
     void close().catch(() => {});
   };
-  const deliver = (frame: AcpStreamMessage) => {
+  const deliver = (wire: AcpStreamMessage) => {
+    // Restore proxied Paseo calls first so the watch, the SDK and replay all see the real tool.
+    const frame = metaToolCalls.map(wire, restoreMetaTool);
     watch.observe("in", frame, Date.now());
     controller.enqueue(toolResults.map(frame));
   };
