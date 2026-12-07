@@ -90,17 +90,43 @@ for (const scenario of ["recover", "tool-recover", "read-docs-recover"]) test(`r
   }
 });
 
-test("zero-progress second stall circuit-breaks immediately; a new user round gets a fresh allowance", {timeout: 10000}, async t => {
+test("repeated reasoning-only stalls exhaust all 3 continuations cleanly; a new user round gets a fresh allowance", {timeout: 10000}, async t => {
   const h = await setup(t, "repeat");
   await h.prompt();
   await h.wait(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
   await sleep(400);
-  assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel", "session/prompt", "session/cancel"]);
-  assert.deepEqual(h.events.filter(e => e.type === "session.turn").map(e => e.state), ["started", "canceled", "started", "canceled"]);
+  assert.deepEqual((await h.trace()).map(r => r.method), [
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+  ]);
+  assert.deepEqual(h.events.filter(e => e.type === "session.turn").map(e => e.state), [
+    "started", "canceled",
+    "started", "canceled",
+    "started", "canceled",
+    "started", "canceled",
+  ]);
+  assert.equal(h.events.filter(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-resumed").length, 3);
+  const stopped = h.events.find(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
+  assert.ok(stopped?.type === "session.notice" && /3\/3/.test(stopped.notice.title));
   const from = h.events.length;
   await h.prompt("new-user", "PRIVATE_NEW");
   await h.wait(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped", from);
-  assert.equal((await h.trace()).filter(r => r.method === "session/prompt").length, 4);
+  assert.equal((await h.trace()).filter(r => r.method === "session/prompt").length, 8);
+});
+test("real SDK recovers after repeated reasoning-only stalls within maxContinuations", {timeout: 10000}, async t => {
+  const h = await setup(t, "reasoning-then-recover");
+  await h.prompt();
+  await h.wait(e => e.type === "session.turn" && e.state === "completed");
+  assert.deepEqual((await h.trace()).map(r => r.method), [
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt",
+  ]);
+  assert.equal(h.events.filter(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-resumed").length, 3);
+  assert.ok(h.events.some(e => e.type === "timeline.item" && e.item.type === "assistant_message" && e.item.text === "RECOVERED"));
 });
 test("real SDK allows up to 3 continuations across substantive progress and finishes on attempt 3/3", {timeout: 10000}, async t => {
   const h = await setup(t, "progress-recover");
@@ -123,25 +149,35 @@ test("real SDK exhausts cleanly after 3/3 continuations even with progress", {ti
   assert.equal((await h.trace()).filter(r => r.method === "session/prompt").length, 4);
   assert.equal((await h.trace()).filter(r => r.method === "session/cancel").length, 4);
 });
-test("real SDK stale tool echo from prior turn never bypasses zero-progress circuit break", {timeout: 10000}, async t => {
+test("real SDK stale tool echo from prior turn never fabricates resumed notice while exhausting 3/3 cleanly", {timeout: 10000}, async t => {
   const h = await setup(t, "stale-tool-echo");
   await h.prompt();
   await h.wait(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
   await sleep(400);
-  assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel", "session/prompt", "session/cancel"]);
+  assert.deepEqual((await h.trace()).map(r => r.method), [
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+  ]);
   assert.equal(h.events.filter(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-resumed").length, 0);
   const stopped = h.events.find(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
-  assert.ok(stopped?.type === "session.notice" && /No substantive progress/i.test(stopped.notice.title));
+  assert.ok(stopped?.type === "session.notice" && /3\/3/.test(stopped.notice.title));
 });
-test("real SDK stale messageId chunk from prior turn never bypasses zero-progress circuit break", {timeout: 10000}, async t => {
+test("real SDK stale messageId chunk from prior turn never fabricates resumed notice while exhausting 3/3 cleanly", {timeout: 10000}, async t => {
   const h = await setup(t, "stale-message-echo");
   await h.prompt();
   await h.wait(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
   await sleep(400);
-  assert.deepEqual((await h.trace()).map(r => r.method), ["session/prompt", "session/cancel", "session/prompt", "session/cancel"]);
+  assert.deepEqual((await h.trace()).map(r => r.method), [
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+    "session/prompt", "session/cancel",
+  ]);
   assert.equal(h.events.filter(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-resumed").length, 0);
   const stopped = h.events.find(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
-  assert.ok(stopped?.type === "session.notice" && /No substantive progress/i.test(stopped.notice.title));
+  assert.ok(stopped?.type === "session.notice" && /3\/3/.test(stopped.notice.title));
 });
 test("synchronous configure inside continuing notice aborts continuation even before later Stop", {timeout: 10000}, async t => {
   const h = await setup(t, "slow-config");

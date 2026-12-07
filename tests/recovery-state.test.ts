@@ -130,30 +130,36 @@ for (const action of ["none", "stop", "message", "runtime-failure"]) test(`inter
   }
 });
 for (const nonProgress of ["nothing", "reasoning-only", "blank-assistant", "running-tool", "stale-tool-echo"])
-  test(`zero substantive progress circuit-breaks immediately (${nonProgress})`, async t => {
+  test(`retries up to maxContinuations even without substantive progress (${nonProgress})`, async t => {
     const h = setup(t); h.start();
-    const id1 = h.stall("user"); h.ack(id1); h.end("cancelled", "user"); await sleep(10);
-    h.bindContinuation("c1");
-    if (nonProgress === "reasoning-only") {
-      h.wire("c1", {resumed: true, progress: false});
-      h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "reasoning", id: "r1", text: "thinking..."}});
-    } else if (nonProgress === "blank-assistant") {
-      h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "assistant_message", id: "a1", text: "   "}});
-    } else if (nonProgress === "running-tool") {
-      h.wire("c1", {resumed: true, progress: false});
-      h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "tool_call", id: "t1", callId: "t1", name: "read_file", detail: {type: "read", filePath: "/tmp/f"}, status: "running", error: null}});
-    } else if (nonProgress === "stale-tool-echo") {
-      // Watch rejects retired/prior-turn echoes, so turnProgress remains false even if SDK forwards a completed tool snapshot.
-      h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "tool_call", id: "old", callId: "old", name: "run_command", detail: {type: "read", filePath: "/tmp/f"}, status: "completed", error: null}});
+    let turnId = "user";
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      const cid = h.stall(turnId); h.ack(cid); h.end("cancelled", turnId); await sleep(10);
+      assert.equal(h.sent.filter(i => i.type === "session.prompt").length, attempt);
+      turnId = `c${attempt}`;
+      h.bindContinuation(turnId);
+      if (nonProgress === "reasoning-only") {
+        h.wire(turnId, {resumed: true, progress: false});
+        h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "reasoning", id: `r${attempt}`, text: "thinking..."}});
+      } else if (nonProgress === "blank-assistant") {
+        h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "assistant_message", id: `a${attempt}`, text: "   "}});
+      } else if (nonProgress === "running-tool") {
+        h.wire(turnId, {resumed: true, progress: false});
+        h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "tool_call", id: `t${attempt}`, callId: `t${attempt}`, name: "read_file", detail: {type: "read", filePath: "/tmp/f"}, status: "running", error: null}});
+      } else if (nonProgress === "stale-tool-echo") {
+        // Watch rejects retired/prior-turn echoes, so turnProgress remains false even if SDK forwards a completed tool snapshot.
+        h.recovery.event({type: "timeline.item", sessionId: "s", item: {type: "tool_call", id: "old", callId: "old", name: "run_command", detail: {type: "read", filePath: "/tmp/f"}, status: "completed", error: null}});
+      }
     }
-    const id2 = h.stall("c1"); h.ack(id2); h.end("cancelled", "c1"); await sleep(10);
-    assert.equal(h.sent.filter(i => i.type === "session.prompt").length, 1, "must not attempt continuation 2/3 without substantive progress");
+    const finalCancel = h.stall(turnId); h.ack(finalCancel); h.end("cancelled", turnId); await sleep(10);
+    assert.equal(h.sent.filter(i => i.type === "session.prompt").length, 3, "must exhaust configured 3 continuations cleanly");
     const stopped = h.events.find(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-stopped");
-    assert.ok(stopped?.type === "session.notice" && /No substantive progress/i.test(stopped.notice.title));
+    assert.ok(stopped?.type === "session.notice" && /3\/3/.test(stopped.notice.title));
     const phases = h.log.mock.calls.filter(c => c.arguments[0] === "[antigravity:recovery]").map(c => JSON.parse(c.arguments[1] as string).phase);
-    assert.ok(phases.includes("no-progress"));
+    assert.ok(phases.includes("exhausted"));
+    assert.ok(!phases.includes("no-progress"));
     const resumedNotices = h.events.filter(e => e.type === "session.notice" && e.notice.id === "antigravity-recovery-resumed");
-    assert.equal(resumedNotices.length, ["reasoning-only", "running-tool"].includes(nonProgress) ? 1 : 0);
+    assert.equal(resumedNotices.length, ["reasoning-only", "running-tool"].includes(nonProgress) ? 3 : 0);
   });
 for (const kind of ["assistant", "tool"]) test(`substantive ${kind} progress permits up to 3 continuations then stops`, async t => {
   const h = setup(t); h.start();

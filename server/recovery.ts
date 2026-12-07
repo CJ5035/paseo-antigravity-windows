@@ -22,7 +22,6 @@ const MAX_BACKOFF_MS = 60_000;
 interface Chain {
   messageId: string;
   attempts: number;
-  progressSeen: boolean;
   stallMs?: number;
   turnId?: string;
   cancelId?: string;
@@ -104,7 +103,6 @@ export class Recovery {
       this.chains.set(input.sessionId, {
         messageId: input.prompt.clientMessageId,
         attempts: 0,
-        progressSeen: false,
       });
     } else if (["session.interrupt", "session.close", "session.open"].includes(input.type)) {
       this.invalidate(input.sessionId);
@@ -133,10 +131,9 @@ export class Recovery {
   private stopReasonFor(
     chain: Chain,
     cfg = this.currentConfig(),
-  ): "disabled" | "exhausted" | "no-progress" | undefined {
+  ): "disabled" | "exhausted" | undefined {
     if (chain.continuationDisabled || !cfg.enabled || cfg.maxContinuations === 0) return "disabled";
     if (chain.attempts >= cfg.maxContinuations) return "exhausted";
-    if (chain.attempts > 0 && !chain.progressSeen) return "no-progress";
     return undefined;
   }
   private backoffMs(nextAttempt: number) {
@@ -161,7 +158,7 @@ export class Recovery {
   private stopChain(
     sessionId: string,
     chain: Chain,
-    stopReason: "disabled" | "exhausted" | "no-progress",
+    stopReason: "disabled" | "exhausted",
     cfg: RecoveryConfig,
   ) {
     if (this.chains.get(sessionId) !== chain) return;
@@ -172,9 +169,7 @@ export class Recovery {
       ? disabledBySwitch
         ? "Upstream stream stalled; stopped automatically (auto-recovery disabled). Check the current state and continue manually."
         : "Upstream stream stalled; stopped automatically (automatic continuation disabled). Check the current state and continue manually."
-      : stopReason === "no-progress"
-        ? `No substantive progress after automatic continuation (${chain.attempts}/${cfg.maxContinuations}); stopped automatically. Check the current state and continue manually.`
-        : `Upstream stream stalled again after ${chain.attempts}/${cfg.maxContinuations} automatic continuations; stopped automatically. Check the current state and continue manually.`;
+      : `Upstream stream stalled again after ${chain.attempts}/${cfg.maxContinuations} automatic continuations; stopped automatically. Check the current state and continue manually.`;
     this.notice(sessionId, "stopped", title);
   }
   stall(sessionId: string, turnId: string) {
@@ -186,8 +181,6 @@ export class Recovery {
       this.ports.transport(sessionId)?.watch.clearStallReported(turnId);
       return;
     }
-    if (chain.attempts > 0 && this.ports.transport(sessionId)?.watch.turnProgress(turnId).progress)
-      chain.progressSeen = true;
     const requestId = `antigravity-recovery:${randomUUID()}`;
     chain.cancelId = requestId;
     chain.stallMs = cfg.stallMs;
@@ -198,9 +191,7 @@ export class Recovery {
       ? `Upstream stream silent for over ${chain.stallMs / 1000}s; auto-cancel triggered (automatic continuation disabled).`
       : stopReason === "exhausted"
         ? `Upstream stream stalled again after ${chain.attempts}/${cfg.maxContinuations} automatic continuations; stopping automatically.`
-        : stopReason === "no-progress"
-          ? `No substantive progress after automatic continuation (${chain.attempts}/${cfg.maxContinuations}); stopping automatically without another retry.`
-          : `Upstream stream silent for over ${chain.stallMs / 1000}s; auto-cancel triggered. Will attempt continuation ${chain.attempts + 1}/${cfg.maxContinuations} after clean cancel.`;
+        : `Upstream stream silent for over ${chain.stallMs / 1000}s; auto-cancel triggered. Will attempt continuation ${chain.attempts + 1}/${cfg.maxContinuations} after clean cancel.`;
     this.notice(sessionId, "cancel", title);
     // Notice listeners can synchronously deliver a user Stop/new message.
     if (!this.live(sessionId, chain)) {
@@ -245,7 +236,6 @@ export class Recovery {
       }
       const stallMs = chain.stallMs ?? latestCfg.stallMs;
       chain.attempts = nextAttempt; // Consume BEFORE admission; never refund an attempted continuation.
-      chain.progressSeen = false;
       chain.outputSeen = false;
       chain.messageId = `antigravity-continuation:${randomUUID()}`;
       chain.turnId = undefined;
@@ -331,9 +321,8 @@ export class Recovery {
     }
     if (event.type === "timeline.item" && chain && chain.attempts > 0 && chain.turnId && !chain.cancelId) {
       // Rely on Watch's wire-level turn ownership so stale/retired tool echoes
-      // forwarded by the SDK cannot fabricate resumed activity or progress.
+      // forwarded by the SDK cannot fabricate resumed activity.
       const state = this.ports.transport(sessionId)?.watch.turnProgress(chain.turnId);
-      if (state?.progress) chain.progressSeen = true;
       if (state?.resumed && !chain.outputSeen) {
         chain.outputSeen = true;
         const cfg = this.currentConfig();

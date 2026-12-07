@@ -21,7 +21,7 @@ export const messages = defineTranslations({
         "Range {{min}}–{{max}} seconds (default {{defaultValue}}). Counts only eligible silence with no foreground tools, approvals, or observed background jobs. Increase further (e.g. 450–600) if Extra High thinking turns stay quiet longer.",
       retriesLabel: "Maximum continuation retries",
       retriesHint:
-        "Range {{min}}–{{max}} (default {{defaultValue}}). Permits up to this many continuations per user round when substantive progress is made; zero-progress retries circuit-break immediately. Set to 0 to auto-cancel without continuing.",
+        "Range {{min}}–{{max}} (default {{defaultValue}}). Permits up to this many deduplicated continuations per user round with exponential backoff while safety gates hold. Set to 0 to auto-cancel without continuing.",
       actionsLabel: "Apply parameters",
       actionsHint:
         "Changes take effect immediately for active and new sessions without reloading the plugin.",
@@ -87,7 +87,7 @@ export const messages = defineTranslations({
         "范围 {{min}}–{{max}} 秒（默认 {{defaultValue}} 秒）。仅累计无前台工具、无待审批、无已识别后台任务时的静默时间；如 Extra High 深度思考静默更久，可继续调大（如 450–600 秒）。",
       retriesLabel: "最大续接重试次数",
       retriesHint:
-        "范围 {{min}}–{{max}} 次（默认 {{defaultValue}} 次）。每轮有实质进展时按指数退避最多续接该次数，零进展会立即熔断停止；设为 0 表示仅自动中断、不自动续接。",
+        "范围 {{min}}–{{max}} 次（默认 {{defaultValue}} 次）。满足安全门禁时，每条用户消息最多按指数退避自动续接该次数；设为 0 表示仅自动中断、不自动续接。",
       actionsLabel: "应用参数",
       actionsHint: "保存后立即对当前与新建会话生效，无需重载插件。",
       saveButton: "保存更改",

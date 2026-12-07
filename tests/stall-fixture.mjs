@@ -34,8 +34,13 @@ readline.createInterface({input: process.stdin}).on("line", line => {
     prompts++;
     const input = m.params.prompt[0].text;
     const finish = () => {text("RECOVERED"); reply({stopReason: "end_turn"}); pending = undefined;};
-    if (input === "user-next" || (prompts > 1 && !["repeat", "progress-recover", "progress-exhaust", "stale-tool-echo", "stale-message-echo"].includes(scenario) &&
+    if (input === "user-next" || (prompts > 1 && !["repeat", "reasoning-then-recover", "progress-recover", "progress-exhaust", "stale-tool-echo", "stale-message-echo"].includes(scenario) &&
         !(scenario.startsWith("scope-") && prompts === 2))) {finish(); return;}
+    if (scenario === "reasoning-then-recover") {
+      if (prompts === 4) {finish(); return;}
+      text("PRIVATE_THOUGHT", true);
+      return;
+    }
     if (scenario === "stale-tool-echo") {
       if (prompts === 1) tool({toolCallId: "old-tool", name: "run_command", rawOutput: {exit_code: 0, output: "DONE"}});
       else update({sessionUpdate: "tool_call_update", toolCallId: "old-tool", status: "completed", rawOutput: {exit_code: 0, output: "STALE_ECHO"}});
