@@ -36,7 +36,22 @@
 
 ## Upstream record (macOS), not local verification: opt-in Paseo MCP lazy proxy (issue #7)
 
-> Everything in this section is copied from the upstream repository (`0fdebd5`) and was measured by upstream on macOS with `agy 1.5.20`. None of it was run on this Windows checkout; local results are recorded in the separate section below.
+> Everything in this section is copied from the upstream repository (`0fdebd5` and the `6d45244` release metadata) and was measured by upstream on macOS with `agy 1.5.20`. None of it was run on this Windows checkout; local results are recorded in the separate section below.
+
+### Upstream release record for 0.9.0 (macOS and upstream CI), not local verification
+
+> Taken from upstream's v0.9.0 release notes (`6d45244`), written by the upstream maintainer on macOS. Upstream's test counts are intentionally not reproduced here; this Windows checkout's own results belong in the separate local section.
+
+- Upstream reports PR #8 was reviewed at `36ff4c6` and merged as `0fdebd5`, based on `826ef88`, with no remaining code-level merge blocker.
+- Upstream reports that its macOS typecheck and its SDK `0.17.3` and `0.18.2` suites finished with zero failures, plus one extra run against an isolated temporary SDK `0.19.1` resolver. That extra check does not change the pinned dependencies or the minimum supported version, and none of it was run on this checkout.
+- Upstream maintainer smoke test (macOS, Paseo `0.19.1` daemon, official `agy 1.5.24`, native `auto` mode): a directed, read-only request discovered a read-only Paseo tool through `tool_search` and then called it. The maintainer reported two approval dialogs; the recorded timeline showed the discovery call with the expected query, then the real tool name, a completed response and no pending permission. No write operation was requested.
+- That smoke test confirms the basic discovery/call path and the real-tool timeline label only. Approval-card fields/buttons, every settings interaction, explicit resume/history replay, a proxy-off comparison on `agy 1.5.24`, and mobile rendering remain unverified. The older live fixture evidence below keeps its original `agy 1.5.20` scope.
+- Upstream Windows CI on merge commit `0fdebd5` passed typechecking and both suites ([run 47313612341](https://github.com/robbin/paseo-antigravity/actions/runs/47313612341)). This is upstream's automated coverage, not a run of this checkout and not interactive Windows UI acceptance.
+- Upstream's final release-metadata checks (typecheck, `git diff --check`, and the manifest/settings/MCP-settings targeted suites) passed on its side.
+- Other upstream changes since `v0.8.0`, already merged here by earlier steps: sanitized Windows Job Object helper diagnostics and the API-key `no_quota` fallback; automatic host usage refresh is retained. Upstream's release metadata and bilingual listing text now describe the optional MCP listener and the three settings documents. This fork keeps `@getpaseo/plugin` at `0.17.3`, the local script set and no runtime dependencies.
+- Local Windows results for this merge, including the measured test counts, are recorded in the local section of this file once measured on this machine.
+
+### Implementation and contributor verification
 
 A default-off compatibility layer for [google-antigravity/antigravity-cli#1530](https://github.com/google-antigravity/antigravity-cli/issues/1530): `agy acp` forces session-injected MCP tools eager and silently drops the largest schemas over budget. It is not a transparent proxy; it changes how deferred tools are discovered and called.
 
@@ -99,13 +114,13 @@ After each round of corrections the live resume run was repeated against `agy 1.
 
 Not validated:
 
-- The plugin has not been reloaded into a running Paseo host with this change. Both entry points bundle cleanly with the host compiler's esbuild options (Node built-ins stay external), and the settings section and restored approval cards are verified at the event level, not in the desktop or mobile UI.
+- At contributor handoff, the plugin had not been reloaded into a running Paseo host. The maintainer subsequently reloaded it and ran the limited smoke test recorded above. Both entry points bundle cleanly with the host compiler's esbuild options (Node built-ins stay external); full settings/approval-card visual verification remains pending.
 - The silent drop itself did not occur in the live runs (all 54 tools were callable with the proxy off in a fresh working directory); whether a given session loses tools depends on what else shares the budget.
 - Deferred-tool discovery was checked with one directed prompt per run, not over long real workflows. Token cost was not measured; the figures above are JSON bytes.
 - Native `accept-edits` and `plan` modes were not run.
 - In history replay, restoration is keyed on the wire name and input shape and cannot tell an upstream tool that itself is named `tool_call`; see Known Boundaries in the README. Live frames are not affected.
 - The default direct list and the 16 KB budget are provisional.
-- The proxy and its tests were run on macOS only; Windows, supported upstream since `v0.8.0`, was not validated. The proxy is a loopback listener inside the plugin process and involves no process groups.
+- Contributor live proxy runs were on macOS only. Windows CI subsequently passed on the merge commit as recorded above, but interactive Windows proxy behavior remains unverified. The proxy is a loopback listener inside the plugin process and involves no process groups.
 
 ## 0.8.0 release: Windows support via Job Object process cleanup (PR #5)
 
