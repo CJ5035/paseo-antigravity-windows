@@ -1,6 +1,24 @@
 # Better Paseo Antigravity validation
 
-## Unreleased: merge upstream v0.8.0 into Windows-support `main`
+## Unreleased: merge upstream v0.9.0 and v0.10.0 into Windows-support `main`
+
+- Merge context: upstream `c4f2635` through `0aee7fe` (releases v0.9.0 and v0.10.0) merged into local `main` as eight first-parent merge commits, `56ef84e` through `8c01bc7`, on top of `61349ae`. Measurements were taken at `8c01bc7`, before the documentation-only commit that records them.
+- Environment: Windows 11 (`10.0.26300`), Node.js `v22.23.4`, pnpm `11.3.0`, gcc `16.1.0` (compiles the native CLI test fixture); root SDK `@getpaseo/plugin` `0.17.3`, `tests/sdk-current` `0.18.2`.
+- Measured commands and results in this environment, at `8c01bc7`, all exit 0:
+  - `pnpm install --frozen-lockfile` and `pnpm --dir tests/sdk-current install --ignore-workspace --frozen-lockfile --ignore-scripts`: pass (already up to date); afterwards `git status --short` showed no change to tracked files under `tests/sdk-current`.
+  - `pnpm typecheck`: pass.
+  - `pnpm test` (SDK `0.17.3`, preloaded via `tests/windows-helper.setup.ts`): `731` tests, `724` passed, `0` failed, `0` cancelled, `7` skipped.
+  - `pnpm test:questions` (SDK `0.18.2`): `33` tests, `32` passed, `0` failed, `0` cancelled, `1` skipped.
+  - `pnpm test:current` (SDK `0.18.2` full suite): `756` tests, `748` passed, `0` failed, `0` cancelled, `8` skipped.
+  - `git diff --check`: no output, exit 0.
+- Against the v0.8.0 record below (`559` / `584`), both full suites gain 172 tests (`731` and `756`) and the skip counts are unchanged (`7` and `8`).
+- Skipped tests: the 7 in `pnpm test` have the same names, in the same platform-boundary categories, as the 7 listed in the v0.8.0 record below (enumerated from the TAP `SKIP` lines of this run). `pnpm test:current` adds the SDK-`0.18.2`-specific `SDK 0.18.2 Stop behind a 4MiB form answer (cross-turn)` (POSIX-only: resumes the fixture with SIGUSR1), which is also the single `pnpm test:questions` skip. None is a failure.
+- Repeated timing/process runs with `node --import tsx --import ./tests/windows-helper.setup.ts --test --test-concurrency=1 <files>`, each command run twice in a row, every run exit 0 and identical to its twin:
+  - `tests/process-group.test.ts tests/windows-job.test.ts tests/transport-regression.test.ts`: `25` tests, `24` passed, `0` failed, `0` cancelled, `1` skipped (`stdin EPIPE cannot discard a final stdout reply`, Node on Windows cannot close its own fd 0), twice.
+  - `tests/stop-pressure.test.ts tests/watch-stop-delivery.test.ts`: `24` tests, `24` passed, `0` failed, `0` cancelled, `0` skipped, twice.
+- Not run in this pass, so not claimed: any real `agy` session through the optional MCP lazy proxy or the custom provider on Windows (the new tests use mock CLIs and local processes), and the quiet-diagnostic fields in a real long session. The unverified items listed in the v0.8.0 record below also remain unverified.
+
+## Local record: merge upstream v0.8.0 into Windows-support `main` (historical; committed as `61349ae`, counts as measured at that merge state)
 
 - Merge context: upstream `246d399` (v0.8.0, Windows support via Job Object process cleanup, PR #5) merged into local `main` (`b647048`); merge base `397fcdb`. No commit was made by this verification pass — `MERGE_HEAD` is left intact for human confirmation.
 - Environment: Windows 11 (`Microsoft Windows NT 10.0.26300.0`, `x64`), Node.js `v22.23.4`, pnpm `11.3.0`, gcc `16.1.0` (compiles the native CLI test fixture), root SDK `@getpaseo/plugin` pinned at `0.17.3`; `tests/sdk-current` pins `0.18.2`.
@@ -36,19 +54,19 @@
 
 ## Upstream record (macOS), not local verification: 0.10.0 release metadata (optional custom provider clone and recovery/watch fixes)
 
-> Everything in this section is copied from the upstream repository (the `0aee7fe` release metadata, dated 2026-12-07) and was recorded by the upstream maintainer on macOS. None of it was run on this Windows checkout; local results are recorded in the separate local section of this file. Upstream's test counts are intentionally not reproduced here.
+> Adapted from the upstream repository (the `0aee7fe` release metadata, dated 2026-12-07). The upstream-reported items were recorded by the upstream maintainer on macOS, and none of them was run on this Windows checkout; the final sentence of the release-metadata bullet describes this fork, not upstream. Local results are recorded in the "Unreleased: merge upstream v0.9.0 and v0.10.0" section at the top of this file. Upstream's test counts are intentionally not reproduced here.
 
 - Changes since upstream `v0.9.0`, as reported by upstream:
   - `a86bc21`: added an optional configurable custom provider clone (`better-paseo-antigravity-custom`, hidden unless configured under `agents.providers`).
   - `ceb4855`: removed the zero-progress circuit breaker before the configured retry limit in SSE stall recovery.
   - `a21038d`: released turn-scoped background guards on subsequent user turns after a clean user Stop cancellation, updated unnamed tool guards once `run_command` arrives, added background-task counts and `recoveryBlockedBy` quiet diagnostics, and silently settled `disposed` stops.
-- Upstream reports that its macOS typecheck and its SDK `0.17.3` and `0.18.2` suites finished with zero failures. None of that was run on this checkout.
+- Upstream's macOS typecheck and SDK `0.17.3` / `0.18.2` suite runs are not reproduced here. None of them was run on this checkout.
 - Upstream synchronized the release metadata and bilingual listing text (`package.json`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`) for `0.10.0` and reports no runtime dependency, lockfile, or minimum Paseo version change. This fork keeps `@getpaseo/plugin` at `0.17.3`, the local script set and no runtime dependencies.
-- Local Windows results for this merge, including the measured test counts, are recorded in the local section of this file once measured on this machine.
+- Local Windows results for this merge, including the measured test counts, are recorded in the "Unreleased: merge upstream v0.9.0 and v0.10.0" section at the top of this file.
 
 ## Upstream record (macOS), not local verification: opt-in Paseo MCP lazy proxy (issue #7)
 
-> Everything in this section is copied from the upstream repository (`0fdebd5` and the `6d45244` release metadata) and was measured by upstream on macOS with `agy 1.5.20`. None of it was run on this Windows checkout; local results are recorded in the separate section below.
+> Taken from the upstream repository (`0fdebd5` and the `6d45244` release metadata) and measured by upstream on macOS with `agy 1.5.20`, except sentences marked Local deviation or stated to describe this fork. None of it was run on this Windows checkout; local results are recorded in the "Unreleased: merge upstream v0.9.0 and v0.10.0" section at the top of this file.
 
 ### Upstream release record for 0.9.0 (macOS and upstream CI), not local verification
 
@@ -61,7 +79,7 @@
 - Upstream Windows CI on merge commit `0fdebd5` passed typechecking and both suites ([run 47313612341](https://github.com/robbin/paseo-antigravity/actions/runs/47313612341)). This is upstream's automated coverage, not a run of this checkout and not interactive Windows UI acceptance.
 - Upstream's final release-metadata checks (typecheck, `git diff --check`, and the manifest/settings/MCP-settings targeted suites) passed on its side.
 - Other upstream changes since `v0.8.0`, already merged here by earlier steps: sanitized Windows Job Object helper diagnostics and the API-key `no_quota` fallback; automatic host usage refresh is retained. Upstream's release metadata and bilingual listing text now describe the optional MCP listener and the three settings documents. This fork keeps `@getpaseo/plugin` at `0.17.3`, the local script set and no runtime dependencies.
-- Local Windows results for this merge, including the measured test counts, are recorded in the local section of this file once measured on this machine.
+- Local Windows results for this merge, including the measured test counts, are recorded in the "Unreleased: merge upstream v0.9.0 and v0.10.0" section at the top of this file.
 
 ### Implementation and contributor verification
 
@@ -77,7 +95,7 @@ A default-off compatibility layer for [google-antigravity/antigravity-cli#1530](
 Verification:
 
 - `pnpm typecheck` and `git diff --check` pass. On top of `main` at `826ef88` (three commits after `v0.8.0`), on macOS: `pnpm test` (SDK `0.17.3`): 618 passed / 10 Windows-only skipped / 0 failed of 628; `pnpm test:current` (SDK `0.18.2`): 643 passed / 10 Windows-only skipped / 0 failed of 653; no cancellations. The same test commands on `826ef88` without the change gave 536 / 10 / 0 of 546 and 561 / 10 / 0 of 571, with the same ten skipped tests. New suites: `mcp-tools`, `mcp-proxy`, `meta-tool-calls`, `mcp-proxy-session`, `mcp-proxy-settings`, plus one settings-screen case.
-- Live comparison with `pnpm test:live:mcp-proxy --confirm-live` against `agy 1.5.20` and model `gemini-4-neon`. The `paseo` server was a local stand-in with 54 echo tools sized like a real catalog; the script approves once per request.
+- Live comparison with upstream's `pnpm test:live:mcp-proxy --confirm-live` (an upstream script, not present in this fork) against `agy 1.5.20` and model `gemini-4-neon`. The `paseo` server was a local stand-in with 54 echo tools sized like a real catalog; the script approves once per request.
 
 | Mode | Proxy | Listed tools / bytes | Direct tool | Deferred tool | Approvals shown | Timeline |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -132,7 +150,7 @@ Not validated:
 - Native `accept-edits` and `plan` modes were not run.
 - In history replay, restoration is keyed on the wire name and input shape and cannot tell an upstream tool that itself is named `tool_call`; see Known Boundaries in the README. Live frames are not affected.
 - The default direct list and the 16 KB budget are provisional.
-- Contributor live proxy runs were on macOS only. Windows CI subsequently passed on the merge commit as recorded above, but interactive Windows proxy behavior remains unverified. The proxy is a loopback listener inside the plugin process and involves no process groups.
+- Contributor live proxy runs were on macOS only. Upstream's Windows CI subsequently passed on the merge commit as recorded above, but interactive Windows proxy behavior remains unverified. The proxy is a loopback listener inside the plugin process and involves no process groups.
 
 ## 0.8.0 release: Windows support via Job Object process cleanup (PR #5)
 
@@ -140,7 +158,7 @@ Not validated:
 - Pipe ownership and shutdown semantics match POSIX: CLI stdio travels on fds 3–5 with the helper dropping its own copies immediately after `CreateProcessW` (verified with a native C fixture `tests/windows-cli-fixture.c`), and an fd 6 sentinel pipe ensures `stopProcessGroup` waits until the CLI process tree has actually exited rather than resolving while the kernel is still tearing down the Job Object.
 - Added `.github/workflows/windows.yml` running full `pnpm typecheck`, `pnpm test` and `pnpm test:current` on `windows-latest`, with POSIX-only tests marked individually via `posixOnly(reason)` in `tests/platform.ts`.
 - Verification on `main`:
-  - macOS local run: `pnpm typecheck` and `git diff --check` pass; baseline SDK `0.17.3`: 516 passed / 10 Windows-only skipped / 0 failed; pinned SDK `0.18.2`: 541 passed / 10 Windows-only skipped / 0 failed.
+  - Upstream macOS local run (upstream record, not local verification; this fork's own counts are in the sections above): `pnpm typecheck` and `git diff --check` pass; baseline SDK `0.17.3`: 516 passed / 10 Windows-only skipped / 0 failed; pinned SDK `0.18.2`: 541 passed / 10 Windows-only skipped / 0 failed.
   - Windows CI on `main` (`e6501e7`, GitHub Actions run `47027840129`): passed on `windows-latest` across both SDK suites.
 
 ## 0.7.2 release: inline skill completion (Issue #10)
