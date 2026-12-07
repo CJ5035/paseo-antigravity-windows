@@ -17,7 +17,7 @@ import { vendor, options } from "./vendor";
 import { defaults, turnMetadata, type Limits } from "./watch";
 import { normalizeSessionCwds } from "./session-cwd";
 import { checkCliVersion, cliVersion } from "./cli-version";
-import { isWindowsHelperError, prepareWindowsHelper } from "./windows-job";
+import { isWindowsHelperError, prepareWindowsHelper, WindowsHelperError } from "./windows-job";
 import { getCatalogCacheKey } from "./catalog-cache-key";
 import { Recovery, type RecoveryConfig, type RecoveryOptions } from "./recovery";
 import { STALL_RECOVERY_DEFAULTS } from "../shared/settings";
@@ -42,8 +42,12 @@ export function provider(
     statusTimeoutMs?: number;
     // Explicit dependency injection for mock executables, never a daemon setting.
     checkVersion?: typeof checkCliVersion;
+    prepareHelper?: () => Promise<unknown>;
   } = {},
 ): ProviderRegistration {
+  const prepareHelper =
+    testOptions.prepareHelper ??
+    (process.platform === "win32" ? prepareWindowsHelper : undefined);
   return {
     id: "better-paseo-antigravity",
     label: "Better Paseo Antigravity",
@@ -102,7 +106,14 @@ export function provider(
             label: "Better Paseo Antigravity",
             acpOptions: { startupTimeoutMs: remaining() },
             connector: async () => {
-              if (process.platform === "win32") await prepareWindowsHelper();
+              if (prepareHelper) {
+                try {
+                  await prepareHelper();
+                } catch (error) {
+                  if (error instanceof WindowsHelperError) safeFailure ??= error.message;
+                  throw error;
+                }
+              }
               const t = createTransport(
                 launch,
                 { cwd: homedir(), env: {} },
@@ -231,9 +242,20 @@ export function provider(
         connector: async () => {
           if (closed) throw new Error("Provider is closed.");
           const context = scope.getStore() ?? { cwd: homedir(), env: {} };
-          if (process.platform === "win32") await prepareWindowsHelper();
-          if (closed) throw new Error("Provider is closed.");
           if (context.sessionId) failures.delete(context.sessionId);
+          if (prepareHelper) {
+            try {
+              await prepareHelper();
+            } catch (error) {
+              if (error instanceof WindowsHelperError) {
+                if (context.request) context.request.failure ??= error.message;
+                if (context.sessionId && !failures.has(context.sessionId))
+                  failures.set(context.sessionId, error.message);
+              }
+              throw error;
+            }
+          }
+          if (closed) throw new Error("Provider is closed.");
           const transport = createTransport(
             launch,
             context,

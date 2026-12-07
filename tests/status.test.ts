@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { provider } from "../server/provider.ts";
 import { cliVersion } from "../server/cli-version.ts";
+import { WindowsHelperError } from "../server/windows-job.ts";
 const fixture = fileURLToPath(new URL("./fixture.mjs", import.meta.url));
 const launch = (scenario = "") => ({
   command: process.execPath,
@@ -73,3 +74,26 @@ test("installation failure and cancellation have safe diagnostics", async () => 
 for (const [text, version] of [["v1.5.16","1.5.16"],["agy v1.5.16 (build)","1.5.16"],
   ["1.5.15","1.5.15"],["1.5.16.2",undefined],["word1.5.16",undefined],["unknown",undefined]])
   test(`shared version parsing: ${text}`, () => assert.equal(cliVersion(text!), version));
+test("status surfaces sanitized WindowsHelperError instead of generic ACP fallback", async () => {
+  const message =
+    "Failed to prepare Windows process cleanup (Job Object helper compile failed, exit 1).";
+  const result = await provider({
+    prepareHelper: async () => {
+      throw new WindowsHelperError(message);
+    },
+  }).status!({ launch: launch() });
+  assert.equal(result.available, false);
+  assert.match(result.diagnostic!, /Job Object helper compile failed, exit 1/);
+  assert.match(result.diagnostic!, /SSH_TTY/);
+  assert.doesNotMatch(result.diagnostic!, /ACP handshake failed/);
+});
+test("status still hides raw non-WindowsHelperError from helper preparation", async () => {
+  const result = await provider({
+    prepareHelper: async () => {
+      throw new Error("C:\\Users\\secret\\raw-error-do-not-show");
+    },
+  }).status!({ launch: launch() });
+  assert.equal(result.available, false);
+  assert.match(result.diagnostic!, /ACP handshake failed/);
+  assert.doesNotMatch(result.diagnostic!, /raw-error-do-not-show/);
+});

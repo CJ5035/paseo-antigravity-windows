@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createTransport } from "../server/transport.ts";
-import { compileHelper, prepareWindowsHelper } from "../server/windows-job.ts";
+import { compileHelper, prepareWindowsHelper, WindowsHelperError } from "../server/windows-job.ts";
 
 const win = process.platform !== "win32" ? { skip: "Windows only" } : {};
 const alive = (pid: number) => {
@@ -60,7 +60,9 @@ test("Windows job: rename failure without a published helper fails explicitly", 
       compile: async (out) => writeFileSync(out, "exe"),
       rename: () => { throw errno("EACCES"); },
     }),
-    /Failed to prepare Windows process cleanup \(Job Object helper publish failed, EACCES\)/,
+    (error: unknown) =>
+      error instanceof WindowsHelperError &&
+      /Failed to prepare Windows process cleanup \(Job Object helper publish failed, EACCES\)/.test(error.message),
   );
   assert.deepEqual(readdirSync(dir), []); // no partial, no target
 });

@@ -59,12 +59,15 @@ export const JOB_SETUP_FAILED = 0x2330;
 export const JOB_START_FAILED = 0x2331;
 const COMPILE_TIMEOUT_MS = 60_000;
 const HELPER_FAILURE_PREFIX = "Failed to prepare Windows process cleanup";
+export class WindowsHelperError extends Error {
+  override readonly name = "WindowsHelperError";
+}
 const failure = (reason: string) =>
-  new Error(`${HELPER_FAILURE_PREFIX} (Job Object helper ${reason}).`);
+  new WindowsHelperError(`${HELPER_FAILURE_PREFIX} (Job Object helper ${reason}).`);
 
 /** True when `error` is the fixed, path-free helper-preparation diagnostic. */
-export function isWindowsHelperError(error: unknown): error is Error {
-  return error instanceof Error && error.message.startsWith(HELPER_FAILURE_PREFIX);
+export function isWindowsHelperError(error: unknown): error is WindowsHelperError {
+  return error instanceof WindowsHelperError;
 }
 
 function compileWithPowerShell(out: string): Promise<void> {
@@ -104,7 +107,11 @@ export async function compileHelper(
     }
     return target;
   } finally {
-    rmSync(partial, { force: true });
+    try {
+      rmSync(partial, { force: true });
+    } catch {
+      /* best-effort cleanup of locked partial output */
+    }
   }
 }
 
