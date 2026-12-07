@@ -81,7 +81,11 @@ function usageJson(stdout: unknown): unknown {
   }
 }
 
-function usageDiagnostic(value: unknown): string | undefined {
+type UsageFailureClassification =
+  | { kind: "error"; message: string }
+  | { kind: "unavailable"; report: UsageReport };
+
+function classifyUsageFailure(value: unknown): UsageFailureClassification | undefined {
   const parsed = failureResponse.safeParse(value);
   if (!parsed.success) return undefined;
   const detail = `${parsed.data.error ?? ""}\n${parsed.data.response ?? ""}`;
@@ -90,13 +94,30 @@ function usageDiagnostic(value: unknown): string | undefined {
       detail,
     )
   )
-    return "Headless agy /usage was rejected by its account/location eligibility check. Interactive /usage may behave differently; this does not by itself mean you are signed out.";
+    return {
+      kind: "error",
+      message:
+        "Headless agy /usage was rejected by its account/location eligibility check. Interactive /usage may behave differently; this does not by itself mean you are signed out.",
+    };
+  if (/\bGEMINI_API_KEY\b|\bapi[ _-]?key\b/i.test(detail))
+    return {
+      kind: "unavailable",
+      report: unavailable({
+        kind: "no_quota",
+        detail:
+          "Antigravity reports quota only for Google sign-in. API key billing has no subscription quota.",
+      }),
+    };
   if (
     /\bauthentication required\b|\bnot (?:logged|signed) in\b|\bplease (?:log|sign) in\b|\blogin required\b/i.test(
       detail,
     )
   )
-    return "Antigravity usage requires sign-in. Run agy in a terminal on this host and complete sign-in.";
+    return {
+      kind: "error",
+      message:
+        "Antigravity usage requires sign-in. Run agy in a terminal on this host and complete sign-in.",
+    };
   return undefined;
 }
 
@@ -227,7 +248,7 @@ interface ActiveRun {
 
 type RunCommandResult =
   | { cancelled: CancelReason }
-  | { cancelled: null; stdout: string };
+  | { cancelled: null; stdout: string; exitCode: number | null };
 
 export class Usage {
   private readonly launches = new Map<string, ProviderLaunch>();
@@ -522,22 +543,7 @@ export class Usage {
           );
           return;
         }
-        if (code !== 0) {
-          const diagnostic = usageDiagnostic(usageJson(stdoutText));
-          if (diagnostic) {
-            finishReject(new Error(diagnostic));
-            return;
-          }
-          const exit =
-            typeof code === "number" && Number.isInteger(code) ? ` (exit ${code})` : "";
-          finishReject(
-            new Error(
-              `Antigravity usage command failed${exit}. Check the official CLI on this host.`,
-            ),
-          );
-          return;
-        }
-        finishResolve({ cancelled: null, stdout: stdoutText });
+        finishResolve({ cancelled: null, stdout: stdoutText, exitCode: code });
       });
     });
   }
@@ -629,8 +635,20 @@ export class Usage {
         }
 
         const payload = usageJson(result.stdout);
-        const diagnostic = usageDiagnostic(payload);
-        if (diagnostic) throw new Error(diagnostic);
+        const failure = classifyUsageFailure(payload);
+        if (failure) {
+          if (failure.kind === "unavailable") return failure.report;
+          throw new Error(failure.message);
+        }
+        if (result.exitCode !== 0) {
+          const exit =
+            typeof result.exitCode === "number" && Number.isInteger(result.exitCode)
+              ? ` (exit ${result.exitCode})`
+              : "";
+          throw new Error(
+            `Antigravity usage command failed${exit}. Check the official CLI on this host.`,
+          );
+        }
         let data: z.infer<typeof response>;
         try {
           data = response.parse(payload);

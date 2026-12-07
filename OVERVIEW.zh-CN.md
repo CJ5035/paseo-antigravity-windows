@@ -64,7 +64,7 @@ Provider 状态检查会在共享的约 95 秒冷启动预算内校验 `agy` CLI
 
 恢复态审批停止超时后的真实 UI 卡片收尾尚未验证。
 
-Google 于 2026 年 12 月 1 日更新 Antigravity 服务条款，明确允许通过受支持接口运行未修改的官方 harness 及 CLI headless mode（`agy -p`），且合规处理仅限 Antigravity 访问而不波及 Google 主账号。自 `v0.7.0` 起，插件恢复「主机 → 使用情况 → 套餐用量」中的配额展示（首次正常安装默认开启，按需执行 `agy -p /usage --output-format json`，复用 Paseo 5 分钟缓存，18 秒超时配合平台原生进程树清理，不产生会话记录），并可在插件设置页的 `usage-quota` 开关中随时切换。关闭开关会立即取消在途查询、丢弃迟到结果、停止新调用并从后续发现结果中移除（Paseo 已缓存的旧报告可能在手动刷新或 5 分钟缓存过期前短暂保留；重新开启会递增输入代次，下次发现直接绕过关闭期缓存）。若 `usage-quota` 配置文件损坏或无法读取，插件会 fail-closed 禁止查询，绝不擅自运行 `agy -p /usage`。遇到自定义 `--app-data-dir`／`--gemini-dir`／`--cli_dir_name` 时返回安全错误，绝不静默查询默认账号。
+Google 于 2026 年 12 月 1 日更新 Antigravity 服务条款，明确允许通过受支持接口运行未修改的官方 harness 及 CLI headless mode（`agy -p`），且合规处理仅限 Antigravity 访问而不波及 Google 主账号。自 `v0.7.0` 起，插件恢复「主机 → 使用情况 → 套餐用量」中的配额展示（首次正常安装默认开启，按需执行 `agy -p /usage --output-format json`，复用 Paseo 5 分钟缓存，18 秒超时配合平台原生进程树清理，不产生会话记录；API Key 登录态降级为无订阅配额提示），并可在插件设置页的 `usage-quota` 开关中随时切换。关闭开关会立即取消在途查询、丢弃迟到结果、停止新调用并从后续发现结果中移除（Paseo 已缓存的旧报告可能在手动刷新或 5 分钟缓存过期前短暂保留；重新开启会递增输入代次，下次发现直接绕过关闭期缓存）。若 `usage-quota` 配置文件损坏或无法读取，插件会 fail-closed 禁止查询，绝不擅自运行 `agy -p /usage`。遇到自定义 `--app-data-dir`／`--gemini-dir`／`--cli_dir_name` 时返回安全错误，绝不静默查询默认账号。
 
 ## 隐私与边界
 

@@ -146,6 +146,7 @@ test("usage source discovers account and parses official multi-group usage forma
   assert.equal(s.provider, p.id);
   assert.deepEqual(s.providers, [p.id]);
   assert.equal(s.label, p.label);
+  assert.equal("refresh" in s, false);
 
   const launch = { command: process.execPath, args: [fixture, "acp"], env: {} };
   const accounts = await s.discover({ kind: "global", launch });
@@ -739,6 +740,109 @@ test("eligibility takes precedence over sign-in advice in the same error", async
     fetchCode(output({ status: "ERROR", error: eligibility, response: "Please sign in again." })),
     /eligibility check/,
   );
+});
+
+for (const exit of [0, 1]) {
+  for (const field of ["error", "response"]) {
+    for (const wording of [
+      "Quota is unavailable when signed in with GEMINI_API_KEY.",
+      "API key billing does not expose subscription quota.",
+      "api_key auth has no quota.",
+      "Using api-key mode.",
+    ]) {
+      test(`usage degrades API key sign-in (${wording}) from ${field} at exit ${exit}`, async () => {
+        const result = await fetchCode(
+          output(
+            {
+              status: "ERROR",
+              error: null,
+              response: null,
+              command: null,
+              [field]: `${wording} ${privateDetail}`,
+            },
+            exit,
+          ),
+        );
+        assert.equal(result.status, "unavailable");
+        if (result.status === "unavailable") {
+          assert.equal(result.problem.kind, "no_quota");
+          assert.match(result.problem.detail, /API key billing has no subscription quota/);
+          assert.doesNotMatch(
+            result.problem.detail,
+            /PRIVATE_SENTINEL|fixture@|example\.invalid/,
+          );
+        }
+      });
+    }
+  }
+}
+
+test("API key no-quota takes precedence over sign-in advice, while eligibility stays highest", async () => {
+  const apiKeyResult = await fetchCode(
+    output({
+      status: "ERROR",
+      error: "GEMINI_API_KEY is active. Please sign in with Google to view quota.",
+    }),
+  );
+  assert.equal(apiKeyResult.status, "unavailable");
+  if (apiKeyResult.status === "unavailable") {
+    assert.equal(apiKeyResult.problem.kind, "no_quota");
+  }
+
+  await rejectsSafely(
+    fetchCode(
+      output({
+        status: "ERROR",
+        error: `${eligibility} GEMINI_API_KEY ${privateDetail}`,
+      }),
+    ),
+    /eligibility check/,
+  );
+});
+
+test("API key wording in stderr, non-JSON stdout, or nonzero SUCCESS payload is not classified as no_quota", async () => {
+  await rejectsSafely(
+    fetchCode(
+      `console.error("GEMINI_API_KEY ${privateDetail}");console.log("GEMINI_API_KEY ${privateDetail}");process.exitCode=4`,
+    ),
+    /command failed \(exit 4\)/,
+  );
+  await rejectsSafely(
+    fetchCode(
+      output(
+        {
+          status: "SUCCESS",
+          error: "GEMINI_API_KEY",
+          command: { name: "usage", data: { groups: [] } },
+        },
+        7,
+      ),
+    ),
+    /command failed \(exit 7\)/,
+  );
+  const ok = await fetchCode(
+    output(
+      {
+        status: "SUCCESS",
+        error: "GEMINI_API_KEY",
+        command: {
+          name: "usage",
+          data: {
+            groups: [
+              {
+                name: "Gemini models",
+                buckets: [
+                  { id: "weekly", name: "Weekly", window: "weekly", remaining_fraction: 0.5 },
+                ],
+              },
+            ],
+          },
+        },
+      },
+      0,
+    ),
+  );
+  assert.equal(ok.status, "available");
 });
 
 for (const data of [
