@@ -34,6 +34,18 @@
 - Behavior boundary: on Windows, the Job Object reaps all descendants on Stop/CLI exit; POSIX process-group semantics on macOS/Linux are unchanged.
 - Explicit unverified items (not run in this environment/pass; stated here rather than assumed passing): a real `agy` ACP session's Stop/residue check against a live process tree; the Paseo client settings page (usage + recovery) rendering; catalog discovery against a real `agy` CLI; quota reporting against a real account; physical sleep/wake; background-task survival across a real daemon restart.
 
+## Upstream record (macOS), not local verification: 0.10.0 release metadata (optional custom provider clone and recovery/watch fixes)
+
+> Everything in this section is copied from the upstream repository (the `0aee7fe` release metadata, dated 2026-12-07) and was recorded by the upstream maintainer on macOS. None of it was run on this Windows checkout; local results are recorded in the separate local section of this file. Upstream's test counts are intentionally not reproduced here.
+
+- Changes since upstream `v0.9.0`, as reported by upstream:
+  - `a86bc21`: added an optional configurable custom provider clone (`better-paseo-antigravity-custom`, hidden unless configured under `agents.providers`).
+  - `ceb4855`: removed the zero-progress circuit breaker before the configured retry limit in SSE stall recovery.
+  - `a21038d`: released turn-scoped background guards on subsequent user turns after a clean user Stop cancellation, updated unnamed tool guards once `run_command` arrives, added background-task counts and `recoveryBlockedBy` quiet diagnostics, and silently settled `disposed` stops.
+- Upstream reports that its macOS typecheck and its SDK `0.17.3` and `0.18.2` suites finished with zero failures. None of that was run on this checkout.
+- Upstream synchronized the release metadata and bilingual listing text (`package.json`, `OVERVIEW.md`, `OVERVIEW.zh-CN.md`) for `0.10.0` and reports no runtime dependency, lockfile, or minimum Paseo version change. This fork keeps `@getpaseo/plugin` at `0.17.3`, the local script set and no runtime dependencies.
+- Local Windows results for this merge, including the measured test counts, are recorded in the local section of this file once measured on this machine.
+
 ## Upstream record (macOS), not local verification: opt-in Paseo MCP lazy proxy (issue #7)
 
 > Everything in this section is copied from the upstream repository (`0fdebd5` and the `6d45244` release metadata) and was measured by upstream on macOS with `agy 1.5.20`. None of it was run on this Windows checkout; local results are recorded in the separate section below.
